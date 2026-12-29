@@ -90,7 +90,6 @@ for event in stream.finish():
 - 复用已固化音频的语言模型 KV，当前编码窗口按需重算。新音频放在已确认文字之前，默认重放文字前缀。
 - 滑窗交接时只保留重叠音频投影和对应文字。近似文本 KV、按注意力选择重叠长度和热词重打分均可单独开启，可能改变识别结果。
 - 当前范围为单声道转写。没有说话人分离、逐词时间戳或自动端点检测。已在 MLX、PyTorch MPS 和 CPU 上实测，CUDA 尚未实测。
-- 旧命令 `asr2stream`、顶层 Python 导入和 `ASR2STREAM_MODEL` 仍可用。新代码推荐使用 `qwen_asr_streamkit` 和 `QWEN_ASR_STREAMKIT_MODEL`。
 
 ## 开发与许可
 

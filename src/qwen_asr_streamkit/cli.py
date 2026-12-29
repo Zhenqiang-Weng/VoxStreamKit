@@ -25,8 +25,7 @@ def parser() -> argparse.ArgumentParser:
     source.add_argument("--mic", action="store_true", help="listen to the default microphone")
     p.add_argument(
         "--model",
-        default=os.getenv("QWEN_ASR_STREAMKIT_MODEL")
-        or os.getenv("ASR2STREAM_MODEL", "models/Qwen3-ASR-0.6B-hf"),
+        default=os.getenv("QWEN_ASR_STREAMKIT_MODEL") or "models/Qwen3-ASR-0.6B-hf",
     )
     p.add_argument("--backend", choices=["auto", "torch", "mlx"], default="auto")
     p.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")

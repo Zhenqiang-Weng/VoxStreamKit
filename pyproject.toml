@@ -25,7 +25,6 @@ dev = ["pytest>=8,<10", "ruff>=0.11"]
 
 [project.scripts]
 qwen-asr-streamkit = "qwen_asr_streamkit.cli:main"
-asr2stream = "qwen_asr_streamkit.cli:main"
 
 [project.urls]
 Repository = "https://github.com/Zhenqiang-Weng/qwen-asr-streamkit"
@@ -33,6 +32,7 @@ Issues = "https://github.com/Zhenqiang-Weng/qwen-asr-streamkit/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["qwen_asr_streamkit", "qwen_asr_streamkit.*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "."]
