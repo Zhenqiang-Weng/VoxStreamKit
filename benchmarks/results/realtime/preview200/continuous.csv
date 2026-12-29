@@ -1,0 +1,4 @@
+source,duration_s,errors,reference,cer,edits_vs_1000,rtf,finish_lag_ms,max_audio,first_30s_p95_ms,last_30s_p95_ms,one_second_ticks,tick_p95_ms,tick_max_ms,updates,late,max_consecutive_late,lag_p50_ms,lag_p95_ms,lag_p99_ms,lag_max_ms,queue_max_ms,gap_max_ms,replay_updates,replay_late
+fleurs,168.84,57,543,10.497,0,0.59,137.95,312,141.95,192.93,168,181.83,253.846,844,16,4,116.18,173.74,214.82,308.217,108.266,391.41,10,0
+fleurs2,177.44,48,550,8.727,0,0.5375,149.29,312,137.84,154.75,177,156.05,176.849,887,0,0,107.03,146.85,160.06,176.849,5.006,266.09,10,0
+lecture,179.9998125,,,,,0.6333,112.7,312,163.15,172.39,179,189.72,263.237,899,15,5,126.14,174.57,210.58,292.439,92.516,282.73,10,1

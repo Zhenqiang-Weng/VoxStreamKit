@@ -1,0 +1,5 @@
+source,policy,chunk_ms,paced,steps,duration_s,switches,short,handoff_p50_ms,handoff_max_ms,mean_audio,max_audio,replayed,rtf,cap_hits,errors,cer,diff_to_fixed
+fleurs,fixed,500,False,338,168.84,10,0,0.4,0.73,203.53,312,1040,0.2267,0,58,10.681,0
+fleurs,attention,500,False,338,168.84,8,7,25.8,260.74,180.46,312,468,0.2272,0,58,10.681,2
+lecture,fixed,200,True,450,90.0,5,0,0.64,1.215,193.72,312,520,0.5738,0,,,0
+lecture,attention,200,True,450,90.0,4,4,43.01,60.433,170.61,312,208,0.6807,0,,,2

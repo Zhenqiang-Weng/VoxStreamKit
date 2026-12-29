@@ -1,0 +1,9 @@
+run,manuscript_chars,edits,diff_pct,spoken_chars,spoken_edits,spoken_diff_pct,substitutions,insertions,deletions
+speech-block24,1402,123,8.773,1413,91,6.44,43,43,5
+speech-hard24,1402,110,7.846,1413,78,5.52,29,45,4
+speech-rolling24,1402,102,7.275,1413,70,4.954,23,43,4
+speech-shift24,1402,101,7.204,1413,69,4.883,22,43,4
+tail/speech-hotwords24-history0,1402,102,7.275,1413,70,4.954,23,43,4
+tail/speech-hotwords24,1402,103,7.347,1413,71,5.025,24,43,4
+tail/speech-posterior24,1402,103,7.347,1413,71,5.025,24,43,4
+tail/speech-rolling24,1402,102,7.275,1413,70,4.954,23,43,4

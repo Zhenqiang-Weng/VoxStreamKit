@@ -1,0 +1,53 @@
+{
+  "seconds": 168.84,
+  "steps": 169,
+  "segments": 11,
+  "cer": {
+    "chars": 543,
+    "errors": 61,
+    "cer": 11.234
+  },
+  "han": {
+    "chars": 493,
+    "errors": 43,
+    "cer": 8.722
+  },
+  "rtf": 0.1078,
+  "p50_ms": 109.11,
+  "p95_ms": 140.6,
+  "max_lag_ms": 174.84,
+  "early_p50_ms": 97.37,
+  "late_p50_ms": 109.97,
+  "encoder_mean_ms": 9.553,
+  "prefill_mean_ms": 34.47,
+  "cached_cnn_blocks": 0,
+  "cached_mel_frames": 0,
+  "cached_encoder_kv": 3276,
+  "cached_text_kv": 0,
+  "max_prefix": 62,
+  "token_limit_steps": 0,
+  "final_edits": 7,
+  "mlx_cache_limit_mib": 128,
+  "peak_active_mib": 1290.0,
+  "end_cache_mib": 128.0,
+  "evictions": 10,
+  "max_audio_tokens": 312,
+  "eviction_p50_ms": 124.155,
+  "model": "mlx/metal/int8",
+  "config": {
+    "chunk_ms": 1000,
+    "window_chunks": 4,
+    "rollback_tokens": 4,
+    "max_new_tokens": 48,
+    "segment_ms": 24000,
+    "overlap_ms": 8000,
+    "encoder_cache": "block",
+    "text_kv": "replay",
+    "text_refresh": 8,
+    "profile": true
+  },
+  "wall_s": 18.227,
+  "source": "fleurs",
+  "baseline": "hard24",
+  "profile": "block24"
+}

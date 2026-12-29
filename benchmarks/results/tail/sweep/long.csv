@@ -1,0 +1,5 @@
+profile,source,errors,cer,han_cer,rtf,p95_ms,prior_hits,revised,unexpected,final_edits
+3.0,fleurs,57,10.497,7.911,0.1205,156.49,652,0,0,0
+4.5,fleurs,57,10.497,7.911,0.1203,157.89,652,0,0,0
+3.0,narration,2,0.351,0.351,0.1303,155.97,498,0,0,0
+4.5,narration,2,0.351,0.351,0.1374,188.14,498,0,0,0

@@ -1,0 +1,27 @@
+{
+  "errors": 105,
+  "reference": 1093,
+  "cer": 9.607,
+  "edits_vs_1000": 0,
+  "independent_edits_vs_1000": 0,
+  "full_updates": 2630,
+  "late": 31,
+  "lag_p95_ms": 165.87,
+  "max_streak": 5,
+  "all": {
+    "total": 32,
+    "matched": 28,
+    "first_settled_ms_p50": 374.55,
+    "first_settled_ms_p95": 1080.21,
+    "first_confirmed_ms_p50": 1521.85,
+    "first_confirmed_ms_p95": 2290.85
+  },
+  "resumed": {
+    "total": 30,
+    "matched": 26,
+    "first_settled_ms_p50": 386.18,
+    "first_settled_ms_p95": 1127.63,
+    "first_confirmed_ms_p50": 1521.85,
+    "first_confirmed_ms_p95": 2051.51
+  }
+}

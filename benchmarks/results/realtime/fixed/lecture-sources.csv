@@ -1,0 +1,4 @@
+source,chunk,duration_ms,voice_start_ms,early_text,raw_first_from_start_ms,first_display_ms,first_settled_ms,first_confirmed_ms,last_settled_after_speech_ms,last_confirmed_after_speech_ms,first_matches_reference,chars,errors,reference_chars,handoff_ms,finish_lag_ms
+lecture,200,90000.0,,0,281.18,281.18,466.45,1695.02,,,,411,,,3.74,147.13
+lecture,500,90000.0,,0,558.84,558.84,558.84,2157.93,,,,411,,,3.772,115.77
+lecture,1000,90000.0,,0,1060.23,1060.23,1060.23,2140.78,,,,412,,,2.599,157.86

@@ -1,0 +1,53 @@
+{
+  "seconds": 141.8303,
+  "steps": 142,
+  "segments": 12,
+  "cer": {
+    "chars": 569,
+    "errors": 2,
+    "cer": 0.351
+  },
+  "han": {
+    "chars": 569,
+    "errors": 2,
+    "cer": 0.351
+  },
+  "rtf": 0.1439,
+  "p50_ms": 132.97,
+  "p95_ms": 207.95,
+  "max_lag_ms": 263.29,
+  "early_p50_ms": 121.7,
+  "late_p50_ms": 128.1,
+  "encoder_mean_ms": 16.789,
+  "prefill_mean_ms": 44.201,
+  "cached_cnn_blocks": 69,
+  "cached_mel_frames": 20994,
+  "cached_encoder_kv": 0,
+  "cached_text_kv": 0,
+  "max_prefix": 44,
+  "token_limit_steps": 0,
+  "final_edits": 2,
+  "mlx_cache_limit_mib": 128,
+  "peak_active_mib": 1258.4,
+  "end_cache_mib": 128.1,
+  "evictions": 11,
+  "max_audio_tokens": 208,
+  "eviction_p50_ms": 136.72,
+  "model": "mlx/metal/int8",
+  "config": {
+    "chunk_ms": 1000,
+    "window_chunks": 4,
+    "rollback_tokens": 4,
+    "max_new_tokens": 48,
+    "segment_ms": 16000,
+    "overlap_ms": 4000,
+    "encoder_cache": "exact",
+    "text_kv": "replay",
+    "text_refresh": 8,
+    "profile": true
+  },
+  "wall_s": 20.438,
+  "source": "narration",
+  "baseline": "hard24",
+  "profile": "rolling16"
+}

@@ -1,0 +1,50 @@
+{
+  "seconds": 168.84,
+  "steps": 169,
+  "segments": 1,
+  "cer": {
+    "chars": 543,
+    "errors": 55,
+    "cer": 10.129
+  },
+  "han": {
+    "chars": 493,
+    "errors": 37,
+    "cer": 7.505
+  },
+  "rtf": 0.1667,
+  "p50_ms": 162.15,
+  "p95_ms": 273.91,
+  "max_lag_ms": 319.9,
+  "early_p50_ms": 124.26,
+  "late_p50_ms": 194.37,
+  "encoder_mean_ms": 15.42,
+  "prefill_mean_ms": 65.432,
+  "cached_cnn_blocks": 95,
+  "cached_mel_frames": 25074,
+  "cached_encoder_kv": 0,
+  "cached_text_kv": 27823,
+  "max_prefix": 368,
+  "token_limit_steps": 0,
+  "changed_steps": 99,
+  "final_edits": 2,
+  "mlx_cache_limit_mib": 128,
+  "peak_active_mib": 1573.8,
+  "end_cache_mib": 128.6,
+  "model": "mlx/metal/int8",
+  "config": {
+    "chunk_ms": 1000,
+    "window_chunks": 4,
+    "rollback_tokens": 4,
+    "max_new_tokens": 48,
+    "segment_ms": 600000,
+    "encoder_cache": "exact",
+    "text_kv": "shift",
+    "text_refresh": 8,
+    "profile": true
+  },
+  "wall_s": 28.164,
+  "source": "fleurs",
+  "baseline": "reference",
+  "profile": "shift"
+}

@@ -1,0 +1,7 @@
+profile,source,errors,cer,han_cer,rtf,p95_ms,prior_hits,revised,unexpected,final_edits
+greedy,fleurs,57,10.497,7.911,0.1251,162.23,0,0,0,0
+posterior,fleurs,57,10.497,7.911,0.1249,162.76,652,0,0,0
+hotwords,fleurs,57,10.497,7.911,0.162,243.44,652,0,0,0
+greedy,narration,2,0.351,0.351,0.1461,185.89,0,0,0,0
+posterior,narration,2,0.351,0.351,0.1305,160.17,498,0,0,0
+hotwords,narration,2,0.351,0.351,0.1309,160.85,498,0,0,0

@@ -1,0 +1,28 @@
+source,policy,end_ms,retained_ms,replayed,reason,attention_mass,call_ms
+fleurs,fixed,24000.0,8000,104,fixed,[],0.368
+fleurs,fixed,40000.0,8000,104,fixed,[],0.358
+fleurs,fixed,56000.0,8000,104,fixed,[],0.443
+fleurs,fixed,72000.0,8000,104,fixed,[],0.37
+fleurs,fixed,88000.0,8000,104,fixed,[],0.695
+fleurs,fixed,104000.0,8000,104,fixed,[],0.361
+fleurs,fixed,120000.0,8000,104,fixed,[],0.398
+fleurs,fixed,136000.0,8000,104,fixed,[],0.536
+fleurs,fixed,152000.0,8000,104,fixed,[],0.73
+fleurs,fixed,168000.0,8000,104,fixed,[],0.408
+fleurs,attention,24000.0,4000,52,coverage,"[0.00975, 0.94874]",260.74
+fleurs,attention,44000.0,4000,52,coverage,"[0.01127, 0.98593]",26.466
+fleurs,attention,64000.0,8000,104,coverage,"[0.64435, 0.25824]",23.872
+fleurs,attention,80000.0,4000,52,coverage,"[0.00333, 0.96521]",21.799
+fleurs,attention,100000.0,4000,52,coverage,"[0.01018, 0.97131]",32.88
+fleurs,attention,120000.0,4000,52,coverage,"[0.01205, 0.98376]",33.737
+fleurs,attention,140000.0,4000,52,coverage,"[0.04914, 0.91133]",24.029
+fleurs,attention,160000.0,4000,52,coverage,"[0.04429, 0.93301]",25.131
+lecture,fixed,24000.0,8000,104,fixed,[],0.843
+lecture,fixed,40000.0,8000,104,fixed,[],0.644
+lecture,fixed,56000.0,8000,104,fixed,[],1.215
+lecture,fixed,72000.0,8000,104,fixed,[],0.48
+lecture,fixed,88000.0,8000,104,fixed,[],0.559
+lecture,attention,24000.0,4000,52,coverage,"[0.01201, 0.97513]",35.125
+lecture,attention,44000.0,4000,52,coverage,"[0.01797, 0.97326]",27.205
+lecture,attention,64000.0,4000,52,coverage,"[0.04587, 0.93805]",60.433
+lecture,attention,84000.0,4000,52,coverage,"[0.01656, 0.96534]",50.891
