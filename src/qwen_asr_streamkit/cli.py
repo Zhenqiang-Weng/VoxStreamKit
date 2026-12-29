@@ -17,7 +17,9 @@ from .stream import SAMPLE_RATE, Event, Stream, StreamConfig
 
 
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Offline Qwen3-ASR streaming (mono 16 kHz PCM16)")
+    p = argparse.ArgumentParser(
+        description="Local streaming ASR with Qwen3-ASR-0.6B-hf (mono 16 kHz PCM16)"
+    )
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument("input", nargs="?", help="WAV file, or - for stdin raw s16le")
     source.add_argument("--mic", action="store_true", help="listen to the default microphone")

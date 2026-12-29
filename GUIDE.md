@@ -120,7 +120,7 @@ uv sync --locked --python 3.12 --all-extras
 
 也可以在独立 Python 环境里使用 `python -m pip install -e '.[torch,mic,dev]'`。Linux 麦克风需要系统提供 PortAudio。Windows 将示例的 `.venv/bin/` 换成 `.venv\Scripts\`。
 
-只在第一次使用时下载权重。下面固定到了实测版本，可将目标改为任意本地路径。推理期间不会自动联网下载。
+MLX 和 PyTorch 共用通义千问 [Qwen3-ASR-0.6B 的 Transformers 原生权重](https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf)。下载时请保留模型名末尾的 `-hf`，普通版的权重键和配置结构不同。下面固定到演示和实测使用的版本，下载一次即可，推理期间只读本地文件。
 
 ~~~bash
 export QWEN_ASR_STREAMKIT_MODEL="models/Qwen3-ASR-0.6B-hf"
@@ -130,7 +130,7 @@ export QWEN_ASR_STREAMKIT_MODEL="models/Qwen3-ASR-0.6B-hf"
   --local-dir "$QWEN_ASR_STREAMKIT_MODEL"
 ~~~
 
-路径优先级为 `--model`、`QWEN_ASR_STREAMKIT_MODEL`、当前目录下的 `models/Qwen3-ASR-0.6B-hf`。`model.safetensors` 的 SHA-256 为 `d3f212dd20abecd315d830bc54ae3865e56ebfc3276484e57b771288ba27fd35`。选用带 `-hf` 后缀的模型，普通版的权重键和配置结构不同。
+路径优先级为 `--model`、`QWEN_ASR_STREAMKIT_MODEL`、当前目录下的 `models/Qwen3-ASR-0.6B-hf`。`model.safetensors` 的 SHA-256 为 `d3f212dd20abecd315d830bc54ae3865e56ebfc3276484e57b771288ba27fd35`。
 
 ## 新音频怎样插进解码上下文
 

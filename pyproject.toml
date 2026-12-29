@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "qwen-asr-streamkit"
 version = "0.1.0"
-description = "Local streaming speech recognition with Qwen3-ASR, MLX and PyTorch"
+description = "Local streaming speech recognition with Qwen3-ASR-0.6B-hf on MLX and PyTorch"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{name = "Qwen ASR StreamKit contributors"}]

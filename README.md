@@ -1,8 +1,10 @@
 # Qwen ASR StreamKit
 
-用 Qwen3-ASR 在本机做流式语音识别。可以每 **200 ms** 更新一次预览，每 **1 秒** 检查一次可确认的文字。支持 Apple Silicon 上的 MLX，以及 PyTorch 的 CPU、MPS 和 CUDA 后端。
+我们基于通义千问 **Qwen3-ASR-0.6B** 的 Transformers 原生权重 [`Qwen/Qwen3-ASR-0.6B-hf`](https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf)，在 MLX 和 PyTorch 上实现了本地流式语音识别，无需重新训练或微调。
 
-Local streaming speech recognition with Qwen3-ASR. Keep a bounded audio window, revise partial transcripts and commit text on a separate clock. This is an independent project.
+StreamKit 缓存已处理的音频，在滑动窗口内插入新音频并修订句尾。M4 演示每 **200 ms** 更新一次预览，每 **1 秒** 检查哪些文字可以确认。
+
+An independent streaming inference engine for **Qwen3-ASR-0.6B** (`Qwen/Qwen3-ASR-0.6B-hf`). Run locally with MLX on Apple Silicon or PyTorch on CPU, MPS or CUDA. No fine-tuning required.
 
 [下载有声演示 · MP4 · 2 分 51 秒](https://github.com/Zhenqiang-Weng/qwen-asr-streamkit/releases/download/v0.1.0/qwen-asr-streamkit-m4-zh.mp4) · [使用指南](GUIDE.md) · [延迟和字错率](benchmarks/PREVIEW200.md) · [缓存实验](benchmarks/README.md)
 
@@ -68,7 +70,7 @@ for event in stream.finish():
 
 ## M4 实测
 
-单路、16 GB 内存、MLX INT8 解码器、FP16 音频塔。用 4 秒编码窗口，保留最近 24 秒上下文，每次重叠 8 秒。结果来自预热后的原速回放，未计入麦克风或界面耗时。
+演示和下表均使用 Qwen3-ASR-0.6B-hf。MLX 加载时将文本解码器量化为 INT8，音频编码器保持 FP16。在 16 GB 内存的 M4 上单路运行，用 4 秒编码窗口，保留最近 24 秒上下文，每次重叠 8 秒。结果来自预热后的原速回放，未计入麦克风或界面耗时。
 
 | 测量项 | 200 ms 预览，1000 ms 确认 |
 | --- | ---: |
@@ -82,6 +84,8 @@ for event in stream.finish():
 平均处理速度跟得上单路输入，短时会有卡顿。需要更多计算余量时试试 `--chunk-ms 500 --window-chunks 8 --commit-ms 1000`。请参阅[完整实验条件与逐轮数据](benchmarks/PREVIEW200.md)和[文本确认策略对比](benchmarks/COMMIT.md)。
 
 ## 工作原理与限制
+
+[Qwen3-ASR 官方实现](https://github.com/QwenLM/Qwen3-ASR#streaming-inference)提供基于 vLLM 的流式推理。StreamKit 直接加载上述权重，在 MLX 和 PyTorch 上自行管理[音频分块、KV 缓存和文本确认](GUIDE.md#新音频怎样插进解码上下文)，不依赖 vLLM。
 
 - 复用已固化音频的语言模型 KV，当前编码窗口按需重算。新音频放在已确认文字之前，默认重放文字前缀。
 - 滑窗交接时只保留重叠音频投影和对应文字。近似文本 KV、按注意力选择重叠长度和热词重打分均可单独开启，可能改变识别结果。
