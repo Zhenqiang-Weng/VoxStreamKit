@@ -1,5 +1,5 @@
 from .backends import load_backend
 from .stream import Event, Stream, StreamConfig
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 __all__ = ["Event", "Stream", "StreamConfig", "load_backend"]
