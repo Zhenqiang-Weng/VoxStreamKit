@@ -1,0 +1,58 @@
+{
+  "back_to_back": {
+    "growing": {
+      "capacities": [
+        256,
+        420,
+        576
+      ],
+      "writes": 600,
+      "pointer_pair_changes": 595,
+      "p50_ms": 3.1058,
+      "p95_ms": 5.0068
+    },
+    "recycled": {
+      "capacities": [
+        512
+      ],
+      "writes": 600,
+      "pointer_pair_changes": 542,
+      "p50_ms": 2.9945,
+      "p95_ms": 5.0307
+    }
+  },
+  "synchronized": {
+    "growing": {
+      "capacities": [
+        256,
+        420,
+        576
+      ],
+      "writes": 600,
+      "pointer_pair_changes": 150,
+      "p50_ms": 2.9787,
+      "p95_ms": 4.7449
+    },
+    "recycled": {
+      "capacities": [
+        512
+      ],
+      "writes": 600,
+      "pointer_pair_changes": 0,
+      "p50_ms": 2.6702,
+      "p95_ms": 4.4451
+    }
+  },
+  "replay": {
+    "switches": 2,
+    "slots": 2,
+    "capacities": [
+      512
+    ],
+    "peak_offset": 386,
+    "layer_pair_checks": 11760,
+    "pointer_pair_changes": 0,
+    "retry_tokens": 9,
+    "retry_accepted": 6
+  }
+}

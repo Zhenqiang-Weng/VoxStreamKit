@@ -208,6 +208,39 @@ def test_overlap_prefill_stays_on_model_worker_and_recovers_from_failure(echo, f
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    ("mode", "experimental", "prepared"),
+    [("adaptive", True, 0), ("adaptive", False, 1), ("strict", True, 1)],
+)
+def test_missed_background_slot_preserves_every_audio_token(echo, mode, experimental, prepared):
+    echo.m4_experimental = experimental
+    cfg = StreamConfig(chunk_ms=200, segment_ms=400, overlap_ms=200, fast_rollover=True)
+    echo.prefill_audio_kv = lambda c, head, audio: c.extend((*head, *audio[:, 0]))
+
+    async def run():
+        async with DynamicBatcher(
+            lambda: echo, cfg, wait_ms=0, warmup=False, latency_guard=mode
+        ) as engine:
+            # Simulate a busy worker. No background slot became available.
+            async def skip_idle():
+                engine.preparations.clear()
+
+            engine._wait_for_input = skip_idle
+            session = engine.open()
+            await session.feed(pcm("B"))
+            await session.feed(pcm("C"))
+            assert session.next_rollover
+            boundary, first = await session.feed(pcm("D"))
+            assert boundary.handoff.prepared_audio == prepared
+            assert first.stats.replayed_audio == 1 - prepared
+            assert first.text == "D"
+            assert engine.streams[session]._decoder.cache == [1, ord("C"), ord("D")]
+            assert engine.foreground_tokens == prepared
+        assert engine.loop_timer is None
+
+    asyncio.run(run())
+
+
 def test_close_during_background_prefill_does_not_share_cache_with_new_stream(echo):
     cfg = StreamConfig(chunk_ms=200, segment_ms=400, overlap_ms=200, fast_rollover=True)
     entered, release = Event(), Event()
@@ -282,13 +315,122 @@ def test_latency_guard_includes_backlogged_input_in_urgent_batch(echo):
 
 
 @pytest.mark.parametrize(
+    ("mode", "experimental", "active_ms", "waiting_ms", "closing", "incoming_rollover", "priority"),
+    [
+        ("strict", True, 90, 2, False, False, 0),
+        ("adaptive", False, 71, 2, False, False, 0),
+        ("adaptive", False, 140, 2, False, False, 2),
+        ("adaptive", True, 69, 2, False, False, 0),
+        ("adaptive", True, 71, 2, False, False, 5),
+        ("adaptive", True, 45, 2, True, False, 5),
+        ("adaptive", True, 140, 65, False, False, 5),
+        ("adaptive", True, 140, 81, False, False, 0),
+        ("adaptive", True, 140, 2, True, True, 0),
+    ],
+)
+def test_adaptive_decode_budget(
+    echo,
+    monkeypatch,
+    mode,
+    experimental,
+    active_ms,
+    waiting_ms,
+    closing,
+    incoming_rollover,
+    priority,
+):
+    import qwen_asr_streamkit.batching as batching
+
+    echo.m4_experimental = experimental
+
+    async def run():
+        async with DynamicBatcher(lambda: echo, CONFIG, warmup=False, latency_guard=mode) as engine:
+            a, b = engine.open(), engine.open()
+            b.next_rollover = incoming_rollover
+            loop = asyncio.get_running_loop()
+            monkeypatch.setattr(batching, "perf_counter", lambda: 10)
+            active = batching._Job(
+                a,
+                pcm("A"),
+                loop.create_future(),
+                arrived=10 - active_ms / 1000,
+                steps=iter(()),
+                closing_window=closing,
+            )
+            waiting = batching._Job(
+                b, pcm("B"), loop.create_future(), arrived=10 - waiting_ms / 1000
+            )
+            engine.enqueue(waiting)
+            for _ in range(priority):
+                engine.enqueue(active)
+                assert engine._take_jobs() == [active]
+            engine.enqueue(active)
+            assert engine._take_jobs() == [waiting, active]
+            assert engine.priority_steps == priority
+            assert engine.consecutive_priority == 0
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("heavy", "age", "wait", "priority", "confirm"),
+    [
+        (False, 45, 1, 0, False),
+        (True, 45, 1, 4, False),
+        (True, 40, 45, 0, False),
+        (True, 100, 51, 0, False),
+        (False, 80, 2, 4, False),
+        (True, 124, 65, 6, True),
+        (True, 124, 81, 0, True),
+    ],
+)
+def test_ring_protects_short_decode_without_starving_prefill(
+    echo, monkeypatch, heavy, age, wait, priority, confirm
+):
+    import qwen_asr_streamkit.batching as batching
+
+    echo.m4_ring = True
+
+    async def run():
+        async with DynamicBatcher(
+            lambda: echo, CONFIG, warmup=False, latency_guard="adaptive"
+        ) as engine:
+            a, b = engine.open(), engine.open()
+            b.next_confirm = heavy
+            a.next_confirm = confirm
+            loop = asyncio.get_running_loop()
+            monkeypatch.setattr(batching, "perf_counter", lambda: 10)
+            active = batching._Job(
+                a, pcm("A"), loop.create_future(), arrived=10 - age / 1000, steps=iter(())
+            )
+            waiting = batching._Job(b, pcm("B"), loop.create_future(), arrived=10 - wait / 1000)
+            engine.enqueue(waiting)
+            for _ in range(priority):
+                engine.enqueue(active)
+                assert engine._take_jobs() == [active]
+            engine.enqueue(active)
+            assert engine._take_jobs() == [waiting, active]
+            assert engine.protected_steps == (priority if heavy else 0)
+            assert engine.priority_steps == priority
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
     ("mode", "deadline", "reserved"),
-    [("strict", 10.1, False), ("adaptive", 10.1, True), ("adaptive", float("inf"), False)],
+    [
+        ("strict", 10.1, False),
+        ("adaptive", 10.1, True),
+        ("adaptive", 10.01, False),
+        ("adaptive", float("inf"), False),
+    ],
 )
 def test_only_a_near_rollover_can_reserve_the_last_idle_slot(
     echo, monkeypatch, mode, deadline, reserved
 ):
     import qwen_asr_streamkit.batching as batching
+
+    echo.m4_experimental = True
 
     async def run():
         async with DynamicBatcher(

@@ -94,6 +94,8 @@ def transport_times(event, due, sent_ms, now):
         ingress_ms=round(inbound, 4),
         return_ms=round(outbound, 4),
         replayed_audio=event["replayed_audio"],
+        retry_tokens=event.get("retry_tokens", 0),
+        retry_accepted=event.get("retry_accepted", 0),
     )
 
 
@@ -261,7 +263,7 @@ def save(path, obj):
     path.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
 
 
-async def run(args, *, fixed_clock=False):
+async def run(args, *, fixed_clock=False, trace_gc=False):
     data = corpus()
     lanes = plan(data, args.seed)
     out = args.out
@@ -376,6 +378,10 @@ async def run(args, *, fixed_clock=False):
         write_rows(out / "handoffs.csv", handoffs)
         write_rows(out / "memory.csv", samples)
         save(out / "run.json", info)
+    if trace_gc:
+        from .gc_probe import extract
+
+        extract(out, t0)
     if (
         any(not m["ok"] for m in sessions)
         or info["after"]["active_sessions"]

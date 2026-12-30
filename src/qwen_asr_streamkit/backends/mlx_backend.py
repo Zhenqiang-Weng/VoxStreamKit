@@ -15,6 +15,12 @@ from .mlx_audio import AudioTower
 from .qwen import QwenBase
 
 
+class _WindowKV(KVCache):
+    # The usual 24 s prompt fits in one allocation. Longer prompts retain
+    # MLX's normal grow-on-demand behaviour, never truncate live context.
+    step = 512
+
+
 def _probe_layers(depth):
     return {depth // 2, 2 * depth // 3}
 
@@ -103,6 +109,8 @@ class MLXBackend(QwenBase):
         m4_fusion=False,
         m4_int8_tiles=False,
         m4_compact=False,
+        m4_experimental=False,
+        m4_ring=False,
         preload=None,
     ):
         start = perf_counter()
@@ -161,6 +169,11 @@ class MLXBackend(QwenBase):
         self.name = f"mlx/metal/int{bits}" if bits else "mlx/metal/float16"
         self.fusion = None
         self.compact = m4_compact
+        self.m4_experimental = m4_experimental
+        self.m4_ring = m4_ring
+        self.ring_tiled = self.ring_wrapped = self.ring_grows = 0
+        # One corrected token plus three speculative rows fit the short M4 kernel.
+        self.continuation_draft_limit = 3 if (m4_experimental or m4_ring) else 0
         if m4_fusion:
             del weights, audio, text
             self.fusion = M4Fusion(self.lm, packed, tiles=m4_int8_tiles, compact=m4_compact)
@@ -182,8 +195,28 @@ class MLXBackend(QwenBase):
     def join_audio(parts):
         return mx.concatenate(parts)
 
+    def warmup_attention(self):
+        if self.m4_ring:
+            from .mlx_ring import warmup
+
+            warmup()
+
     def new_cache(self) -> list[KVCache]:
-        return [KVCache() for _ in self.lm.layers]
+        if getattr(self, "m4_ring", False):
+            from .mlx_ring import RingCache, RingKV
+
+            return RingCache(RingKV() for _ in self.lm.layers)
+        factory = _WindowKV if self.m4_experimental else KVCache
+        return [factory() for _ in self.lm.layers]
+
+    def recycle_cache(self, cache):
+        """Reset logical lengths for this stream only. Drop oversized buffers."""
+        if not self.m4_experimental or any(
+            c.keys is None or c.keys.shape[2] > _WindowKV.step for c in cache
+        ):
+            return None
+        self.crop(cache, 0)
+        return cache
 
     def new_alignment_probe(self, tokens):
         return _AlignmentProbe(self.prompt, len(self.lm.layers), tokens)
@@ -246,6 +279,23 @@ class MLXBackend(QwenBase):
         """Build only the next window's head and acoustic KV. No vocabulary projection."""
         self.forward_batch([LMRequest(cache, head, audio, ())], kv_only=True)
 
+    def _ring_plans(self, requests, kv_spans):
+        from .mlx_ring import RingAttention
+
+        plans = []
+        for req, span in zip(requests, kv_spans, strict=True):
+            front = gap = 0
+            if req.preview:
+                front = len(req.head) + len(req.audio) + len(self.prompt.after_audio)
+                gap = len(req.preview.ids)
+            count = span.stop - span.start
+            self.ring_grows += req.cache[0].offset + count > req.cache[0].limit
+            plan = RingAttention(req.cache, count, front, gap)
+            self.ring_tiled += plan.tiled
+            self.ring_wrapped += plan.wrapped
+            plans.append(plan)
+        return plans
+
     def forward_batch(self, requests, *, kv_only=False):
         """Pack live rows for all linear layers, keeping attention and KV per stream.
 
@@ -253,9 +303,15 @@ class MLXBackend(QwenBase):
         it to the full prefill length or copying every layer's historical KV.
         """
         parts = [self._embeddings(r.head, r.audio, r.text + r.draft) for r in requests]
-        masks = [
-            create_attention_mask(x[None], r.cache[0]) for x, r in zip(parts, requests, strict=True)
-        ]
+        ring = self.m4_ring and self.fusion is not None
+        masks = (
+            None
+            if ring
+            else [
+                create_attention_mask(x[None], r.cache[0])
+                for x, r in zip(parts, requests, strict=True)
+            ]
+        )
         spans = []
         start = 0
         for x in parts:
@@ -284,6 +340,9 @@ class MLXBackend(QwenBase):
 
             layout = Layout(requests, spans, len(self.prompt.after_audio))
             kv_spans = layout.kv_spans
+        if ring:
+            masks = self._ring_plans(requests, kv_spans)
+        routes = tuple(zip(requests, spans, kv_spans, masks, strict=True))
         for i, layer in enumerate(self.lm.layers):
             # Every token needs K/V at every layer. Only the prediction rows
             # feed the final norm, so skip earlier queries and MLP rows here.
@@ -300,11 +359,22 @@ class MLXBackend(QwenBase):
                 k = attn.k_norm(k).transpose(0, 2, 1, 3)
                 v = v.transpose(0, 2, 1, 3)
             contexts = []
-            for r, span, kv, mask in zip(requests, spans, kv_spans, masks, strict=True):
+            for r, span, kv, mask in routes:
                 if single:
                     query, keys, values = q, k, v
                 else:
                     query, keys, values = q[:, :, span], k[:, :, kv], v[:, :, kv]
+                cache = r.cache[i]
+                if ring:
+                    cache.append(keys, values)
+                    if kv_only and i == len(self.lm.layers) - 1:
+                        continue
+                    if last:
+                        query = query[:, :, -r.predictions :]
+                    if r.probe is not None and i in r.probe.layers:
+                        r.probe.save(query, cache.keys, attn.scale)
+                    contexts.append(mask(cache, query, attn.scale, last))
+                    continue
                 if last:
                     # The fused projection has inserted preview K/V already.
                     # These suffix queries always follow them. MLX's causal
@@ -314,7 +384,6 @@ class MLXBackend(QwenBase):
                 elif r.preview:
                     contexts.append(self._preview_attention(attn, r, i, query, keys, values))
                     continue
-                cache = r.cache[i]
                 if self.fusion is None:
                     query = attn.rope(query, offset=cache.offset)
                     keys = attn.rope(keys, offset=cache.offset)
@@ -329,7 +398,8 @@ class MLXBackend(QwenBase):
                     )
                 )
             if kv_only and i == len(self.lm.layers) - 1:
-                mx.eval([(c.keys, c.values) for r in requests for c in r.cache])
+                stores = [c.storage if ring else c for r in requests for c in r.cache]
+                mx.eval([(c.keys, c.values) for c in stores])
                 return
             out = contexts[0] if single else mx.concatenate(contexts, axis=2)
             out = out.transpose(0, 2, 1, 3)
@@ -339,6 +409,10 @@ class MLXBackend(QwenBase):
             x = x + project_out(out.reshape(1, x.shape[1], -1))
             h = layer.post_attention_layernorm(x)
             x = x + (self.fusion.mlp(i, h) if self.fusion else layer.mlp(h))
+            if (self.m4_experimental or ring) and i == 5 and total <= 4 and not kv_only:
+                # Start the short M4 vector pass while Python builds the remaining
+                # layers. The final prediction still synchronizes the entire graph.
+                mx.async_eval(x)
         rows = x[0] if trim_last else suffix(x)[0]
         scores = self.lm.embed_tokens.as_linear(self.lm.norm(rows))
         return batch_predictions(
@@ -421,10 +495,22 @@ class MLXBackend(QwenBase):
         end = start + len(ids)
         if any(layer.offset < end for layer in cache):
             raise ValueError("Text positions and MLX cache disagree")
-        pairs = [
-            (mx.contiguous(c.keys[..., start:end, :]), mx.contiguous(c.values[..., start:end, :]))
-            for c in cache
-        ]
+        if hasattr(cache, "stage_overlap"):
+            pairs = [
+                (
+                    mx.contiguous(c.read(c.storage.keys, start, end)),
+                    mx.contiguous(c.read(c.storage.values, start, end)),
+                )
+                for c in cache
+            ]
+        else:
+            pairs = [
+                (
+                    mx.contiguous(c.keys[..., start:end, :]),
+                    mx.contiguous(c.values[..., start:end, :]),
+                )
+                for c in cache
+            ]
         mx.async_eval(pairs)
         return TextKV(start, ids, pairs)
 

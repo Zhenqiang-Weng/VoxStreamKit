@@ -1,0 +1,559 @@
+[
+  {
+    "start_s": 0,
+    "repeated": [
+      {
+        "ids": [
+          36
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          45,
+          9
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          13,
+          46,
+          38,
+          39
+        ],
+        "mode": "disconnect",
+        "seconds": 6.8553633753803105,
+        "until": 0
+      },
+      {
+        "ids": [
+          15,
+          35,
+          22,
+          6
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          21,
+          2,
+          32,
+          13,
+          31,
+          18,
+          3,
+          7,
+          41,
+          26,
+          23,
+          4
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          2,
+          27,
+          14,
+          1
+        ],
+        "mode": "cancel",
+        "seconds": 6.401010668737836,
+        "until": 0
+      },
+      {
+        "ids": [
+          11,
+          10,
+          19,
+          42
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          44
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      }
+    ],
+    "bridge": {
+      "ids": [
+        10,
+        20,
+        19,
+        15,
+        5,
+        17,
+        14,
+        12,
+        7,
+        1
+      ],
+      "mode": "cancel",
+      "seconds": 0,
+      "until": 302.0088231561523
+    },
+    "tail": {
+      "ids": [
+        2,
+        11,
+        6,
+        14,
+        32,
+        7,
+        19,
+        21,
+        28,
+        18
+      ],
+      "mode": "cancel",
+      "seconds": 0,
+      "until": 600
+    }
+  },
+  {
+    "start_s": 0.1479791371928804,
+    "repeated": [
+      {
+        "ids": [
+          0,
+          47,
+          39
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          30
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          5,
+          40,
+          38,
+          8
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          27,
+          45,
+          19,
+          25
+        ],
+        "mode": "disconnect",
+        "seconds": 9.386822854580913,
+        "until": 0
+      },
+      {
+        "ids": [
+          24,
+          14,
+          37,
+          1
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          43,
+          12,
+          20,
+          25,
+          17,
+          34,
+          46
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          9,
+          16,
+          12,
+          15
+        ],
+        "mode": "cancel",
+        "seconds": 9.327176271071279,
+        "until": 0
+      },
+      {
+        "ids": [
+          16,
+          29
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          33
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          27,
+          28
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      }
+    ],
+    "bridge": {
+      "ids": [
+        2,
+        40,
+        45,
+        11,
+        35,
+        24,
+        38,
+        15,
+        43,
+        42
+      ],
+      "mode": "cancel",
+      "seconds": 0,
+      "until": 303.3865287791883
+    },
+    "tail": {
+      "ids": [
+        25,
+        26,
+        5,
+        18,
+        16,
+        45,
+        35,
+        2,
+        31,
+        43
+      ],
+      "mode": "disconnect",
+      "seconds": 0,
+      "until": 600
+    }
+  },
+  {
+    "start_s": 0.012969667380175938,
+    "repeated": [
+      {
+        "ids": [
+          22,
+          17,
+          36,
+          0
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          14,
+          43,
+          47,
+          34
+        ],
+        "mode": "cancel",
+        "seconds": 7.636690206382179,
+        "until": 0
+      },
+      {
+        "ids": [
+          29,
+          5,
+          45
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          10,
+          39,
+          37,
+          16,
+          6
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          12,
+          20,
+          10,
+          38
+        ],
+        "mode": "disconnect",
+        "seconds": 10.048317258013252,
+        "until": 0
+      },
+      {
+        "ids": [
+          41
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          26,
+          8
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          9,
+          25,
+          42
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          13,
+          34,
+          7,
+          35
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          33,
+          24
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      }
+    ],
+    "bridge": {
+      "ids": [
+        24,
+        16,
+        26,
+        6,
+        36,
+        0,
+        30,
+        17,
+        7,
+        3
+      ],
+      "mode": "cancel",
+      "seconds": 0,
+      "until": 303.7413262347663
+    },
+    "tail": {
+      "ids": [
+        5,
+        38,
+        15,
+        22,
+        24,
+        41,
+        39,
+        18,
+        19,
+        26
+      ],
+      "mode": "cancel",
+      "seconds": 0,
+      "until": 600
+    }
+  },
+  {
+    "start_s": 0.12045282003723114,
+    "repeated": [
+      {
+        "ids": [
+          12
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          23
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          11
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          1,
+          40,
+          21,
+          44
+        ],
+        "mode": "cancel",
+        "seconds": 8.79808004807137,
+        "until": 0
+      },
+      {
+        "ids": [
+          10,
+          29,
+          15,
+          39
+        ],
+        "mode": "disconnect",
+        "seconds": 6.194198568346851,
+        "until": 0
+      },
+      {
+        "ids": [
+          44,
+          21,
+          30,
+          19
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          40,
+          47,
+          43,
+          20
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          15,
+          38
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          31,
+          28,
+          2,
+          32
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          1,
+          18,
+          3,
+          4
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      },
+      {
+        "ids": [
+          14,
+          46,
+          27
+        ],
+        "mode": "finish",
+        "seconds": 0,
+        "until": 0
+      }
+    ],
+    "bridge": {
+      "ids": [
+        16,
+        46,
+        47,
+        2,
+        31,
+        15,
+        8,
+        39,
+        38,
+        6
+      ],
+      "mode": "disconnect",
+      "seconds": 0,
+      "until": 305.14453528168457
+    },
+    "tail": {
+      "ids": [
+        38,
+        14,
+        43,
+        19,
+        32,
+        7,
+        3,
+        37,
+        44,
+        12
+      ],
+      "mode": "cancel",
+      "seconds": 0,
+      "until": 600
+    }
+  }
+]

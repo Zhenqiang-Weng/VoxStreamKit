@@ -24,6 +24,9 @@ def service(
     *,
     fast_rollover=False,
     trace_latency=False,
+    trace_gc=False,
+    m4_experimental=False,
+    m4_ring=False,
     latency_guard=None,
     mlx_wired_mib=0,
 ):
@@ -35,7 +38,7 @@ def service(
     argv = [
         sys.executable,
         "-m",
-        "qwen_asr_streamkit",
+        "benchmarks.gc_probe" if trace_gc else "qwen_asr_streamkit",
         "serve",
         "--port",
         str(port),
@@ -56,6 +59,10 @@ def service(
     ]
     if fast_rollover:
         argv.append("--fast-rollover")
+    if m4_experimental:
+        argv.append("--m4-experimental")
+    if m4_ring:
+        argv.append("--m4-ring")
     if trace_latency:
         argv.append("--trace-latency")
     if latency_guard:
@@ -76,6 +83,8 @@ def service(
                     status["text_alignment"] != policy
                     or not status["backend"].endswith("+compact")
                     or status["fast_rollover"] != fast_rollover
+                    or status.get("m4_experimental", False) != m4_experimental
+                    or status.get("m4_ring", False) != m4_ring
                     or status["trace_latency"] != trace_latency
                     or status["guard_policy"] != latency_guard
                     or status["mlx_wired_mib"] != mlx_wired_mib

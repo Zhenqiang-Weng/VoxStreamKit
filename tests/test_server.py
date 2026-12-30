@@ -82,6 +82,7 @@ def test_fast_rollover_health_and_websocket_handoff(echo):
 
 @pytest.mark.parametrize("trace", [True, False])
 def test_socket_timings_are_opt_in_and_cover_the_whole_job(echo, trace):
+    echo.m4_experimental = True
     config = StreamConfig(chunk_ms=200, segment_ms=400, overlap_ms=200, fast_rollover=True)
     echo.prefill_audio_kv = lambda cache, head, audio: cache.extend((*head, *audio[:, 0]))
     stages = "backlog dispatch requeue peer_kv kv handoff prefill decode publish".split()
@@ -104,11 +105,17 @@ def test_socket_timings_are_opt_in_and_cover_the_whole_job(echo, trace):
             if trace:
                 t = first["timing"]
                 assert t["handoff_ms"] == boundary["handoff"]["compute_ms"]
-                assert t["rebuilt_tokens"] in (0, 1)
+                assert t["rebuilt_tokens"] == 0
                 assert t["continuations"] == 5
-                assert first["replayed_audio"] == 0
+                assert t["worker_cpu_ms"] >= 0
+                assert t["mixed_steps"] == 0 and t["mixed_decode_ms"] == 0
+                assert first["replayed_audio"] + boundary["handoff"]["prepared_audio"] == 1
+                assert first["retry_accepted"] == first["retry_tokens"] == 0
         status = api.get("/health").json()
         assert status["trace_latency"] == trace and status["latency_guard"]
+        assert status["m4_experimental"]
+        assert status["max_loop_lag_ms"] >= 0
+        assert status["max_ws_send_ms"] >= 0
 
 
 def test_openapi_matches_package_version(echo):
@@ -267,7 +274,13 @@ def test_m4_fusion_is_explicit_and_selects_int8(echo, monkeypatch):
         assert calls[-1]["mlx_bits"] == 8
     with TestClient(create_app(backend="mlx", m4_compact=True, warmup=False)) as api:
         assert calls[-1]["m4_compact"] is True
+        assert calls[-1]["m4_experimental"] is False
         assert api.get("/health").json()["m4_vector_batches"] == 0
+    with TestClient(create_app(backend="mlx", m4_experimental=True, warmup=False)):
+        assert calls[-1]["m4_experimental"] is True
+        assert calls[-1]["m4_ring"] is False
+    with TestClient(create_app(backend="mlx", m4_ring=True, warmup=False)):
+        assert calls[-1]["m4_ring"] is True
 
 
 def test_wav_input_validation_and_upload_limit(echo):

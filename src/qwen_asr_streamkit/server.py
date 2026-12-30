@@ -196,6 +196,8 @@ async def _updates(session, chunks):
             message["handoff"] = asdict(e.handoff)
         if e.stats and session.timing:
             message["replayed_audio"] = e.stats.replayed_audio
+            message["retry_tokens"] = e.stats.retry_tokens
+            message["retry_accepted"] = e.stats.retry_accepted
         yield message
     yield dict(type="done", duration_ms=duration_ms, segments=segments, limit_hit=capped)
 
@@ -204,13 +206,17 @@ async def _send(ws, queue, session, timeout):
     handoff_ms = 0.0
     async for message in _updates(session, _socket_chunks(queue)):
         async with asyncio.timeout(timeout):
-            if session.timing:
+            timing = session.timing
+            if timing:
                 if "handoff" in message:
                     handoff_ms = message["handoff"]["compute_ms"]
                 if message.get("compute_ms") is not None:
-                    message["timing"] = session.timing.payload(handoff_ms, perf_counter())
+                    message["timing"] = timing.payload(handoff_ms, perf_counter())
                     handoff_ms = 0.0
+                start = perf_counter()
             await ws.send_json(message)
+            if timing:
+                session.engine.max_send = max(session.engine.max_send, perf_counter() - start)
 
 
 def _sse(message):
@@ -293,6 +299,8 @@ def create_app(
     m4_fusion=False,
     m4_int8_tiles=False,
     m4_compact=False,
+    m4_experimental=False,
+    m4_ring=False,
     config=DEFAULT_CONFIG,
     max_batch_size=4,
     max_sessions=8,
@@ -325,6 +333,8 @@ def create_app(
             m4_fusion=m4_fusion,
             m4_int8_tiles=m4_int8_tiles,
             m4_compact=m4_compact,
+            m4_experimental=m4_experimental,
+            m4_ring=m4_ring,
             mlx_cache_mib=128,
         )
 
@@ -393,6 +403,9 @@ def create_app(
             mlx_wired_mib=mlx_wired_mib,
             m4_tiled_batches=getattr(getattr(engine.model, "fusion", None), "tiled_batches", 0),
             m4_vector_batches=getattr(getattr(engine.model, "fusion", None), "vector_batches", 0),
+            m4_ring_tiled=getattr(engine.model, "ring_tiled", 0),
+            m4_ring_wrapped=getattr(engine.model, "ring_wrapped", 0),
+            m4_ring_grows=getattr(engine.model, "ring_grows", 0),
             language=language,
             **_format(config),
             **engine.metrics(),
@@ -515,6 +528,19 @@ def main(argv=None):
         "--m4-compact",
         action="store_true",
         help="Share M4 INT8 tiles across prefill and token decoding",
+    )
+    p.add_argument(
+        "--m4-ring",
+        action="store_true",
+        help="M4 circular KV, blocked attention and adaptive prefill scheduling (implies compact)",
+    )
+    p.add_argument(
+        "--m4-experimental",
+        action="store_true",
+        help=(
+            "Try M4 KV slot reuse and greedy draft retries (implies --m4-compact), "
+            "with new scheduling under --latency-guard adaptive"
+        ),
     )
     p.add_argument(
         "--sentence-guard",

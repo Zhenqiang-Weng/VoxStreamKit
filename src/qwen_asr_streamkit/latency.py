@@ -18,10 +18,18 @@ class RoundTiming:
     rebuild: float = 0.0
     rebuilt_tokens: int = 0
     peer_rebuild: float = 0.0
+    worker_cpu: float = 0.0
+    mixed_decode: float = 0.0
+    mixed_steps: int = 0
+    long_mixed_steps: int = 0
+    long_mixed_decode: float = 0.0
 
-    def step(self, start, end, batch_rebuild, last_preparation):
+    def step(
+        self, start, end, batch_rebuild, last_preparation, *, cpu=0.0, mixed=False, long_mixed=False
+    ):
         # Each stream experiences the wall time of the shared batch. Do not
         # divide by batch size or add overlapping GPU and CPU timers.
+        self.worker_cpu += cpu
         if not self.steps:
             self.started = start
             self.prefill = end - start - batch_rebuild
@@ -33,6 +41,12 @@ class RoundTiming:
             self.requeue += start - self.finished
             self.decode += end - start - batch_rebuild
             self.peer_rebuild += batch_rebuild
+            if mixed:
+                self.mixed_decode += end - start - batch_rebuild
+                self.mixed_steps += 1
+                if long_mixed:
+                    self.long_mixed_steps += 1
+                    self.long_mixed_decode += end - start - batch_rebuild
         self.finished = end
         self.steps += 1
 
@@ -50,11 +64,16 @@ class RoundTiming:
             # Separate diagnostics, not additional stages on the critical path.
             background_kv=self.background,
             dispatch_in_kv=self.blocked,
+            worker_cpu=self.worker_cpu,
+            mixed_decode=self.mixed_decode,
+            long_mixed_decode=self.long_mixed_decode,
         )
         return dict(
             received_s=self.received,
             sending_s=sending,
             rebuilt_tokens=self.rebuilt_tokens,
             continuations=self.steps - 1,
+            mixed_steps=self.mixed_steps,
+            long_mixed_steps=self.long_mixed_steps,
             **{f"{k}_ms": round(v * 1000, 4) for k, v in stages.items()},
         )

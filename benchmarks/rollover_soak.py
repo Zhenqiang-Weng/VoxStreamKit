@@ -18,6 +18,9 @@ def main():
     parser.add_argument("--alignment", choices=("lexical", "attention"), default="lexical")
     parser.add_argument("--baseline", action="store_true", help="Disable fast rollover")
     parser.add_argument("--trace-latency", action="store_true")
+    parser.add_argument("--m4-experimental", action="store_true")
+    parser.add_argument("--m4-ring", action="store_true")
+    parser.add_argument("--trace-gc", action="store_true", help="Log server GC pauses >= 1 ms")
     parser.add_argument(
         "--latency-guard", nargs="?", const="adaptive", choices=("adaptive", "strict")
     )
@@ -30,11 +33,14 @@ def main():
         args.out / "service.log",
         fast_rollover=not args.baseline,
         trace_latency=args.trace_latency,
+        trace_gc=args.trace_gc,
+        m4_experimental=args.m4_experimental,
+        m4_ring=args.m4_ring,
         latency_guard=args.latency_guard,
         mlx_wired_mib=args.mlx_wired_mib,
     ) as (url, pid):
         run = argparse.Namespace(url=url, pid=pid, seed=args.seed, out=args.out)
-        asyncio.run(soak.run(run, fixed_clock=True))
+        asyncio.run(soak.run(run, fixed_clock=True, trace_gc=args.trace_gc))
     stats, _, _, _ = analyze(args.out, args.alignment)
     print(json.dumps([stats["overall"], stats["handoff"]], indent=2))
 

@@ -192,6 +192,28 @@ class Step:
     beam_changed: bool = False
     beam_ms: float = 0.0
     fusion: FusionStats | None = None
+    retry_tokens: int = 0
+    retry_accepted: int = 0
+
+
+def _matched_draft(draft, predictions, eos, *, ranked=False):
+    if len(predictions) != len(draft) + 1:
+        raise RuntimeError("Invalid draft verification length")
+    for i, proposal in enumerate(draft):
+        predicted = predictions[i][0][0] if ranked else predictions[i]
+        if predicted in eos or proposal != predicted:
+            return i
+    return len(draft)
+
+
+def _resume_draft(remaining, token, budget):
+    # A local substitution, insertion or deletion may leave the rest of the
+    # old suffix intact. Only use a match as a proposal for a fresh forward.
+    for i, old in enumerate(remaining[:3]):
+        if old == token:
+            tail = remaining[i + 1 : i + 1 + budget]
+            return tail if len(tail) >= 2 else ()
+    return ()
 
 
 class Decoder:
@@ -229,6 +251,7 @@ class Decoder:
         self.evicted = 0
         self._prepared: _PreparedAudio | None = None
         self._prepared_windows = 0
+        self._spare = None
         if keep_windows and not hasattr(backend, "join_audio"):
             raise ValueError("This backend does not support retaining projected audio")
         if encoder_cache == "block" and not hasattr(backend, "encode_incremental"):
@@ -249,7 +272,14 @@ class Decoder:
             return 0
         # A failed speculative append must never leave a partially written cache live.
         self._prepared = None
-        cache = staged.cache if staged else self.backend.new_cache()
+        if staged:
+            cache = staged.cache
+        elif hasattr(self.cache, "stage_overlap"):
+            cache = self.cache.stage_overlap()
+        elif self._spare is not None:
+            cache, self._spare = self._spare, None
+        else:
+            cache = self.backend.new_cache()
         head = () if staged else self.backend.prompt.before_audio
         parts = [x for w in windows[done:] for x in w]
         audio = parts[0] if len(parts) == 1 else self.backend.join_audio(parts)
@@ -284,7 +314,17 @@ class Decoder:
         self.preview_prefix = None
         self.probe = None
         self.approximate = False
-        self.cache = staged.cache if staged else self.backend.new_cache()
+        if hasattr(self.cache, "rollover"):
+            self.cache = self.cache.rollover(staged.cache if staged else None)
+            return
+        # Swap stream-local slots only after alignment has read the old KV.
+        # A recycled slot is logically empty, including its prompt and RoPE offset.
+        recycle = getattr(self.backend, "recycle_cache", None)
+        empty = recycle(self.cache) if recycle is not None else None
+        if staged:
+            self.cache, self._spare = staged.cache, empty
+        else:
+            self.cache = empty if empty is not None else self.backend.new_cache()
 
     def step(
         self,
@@ -399,14 +439,7 @@ class Decoder:
             )
             if draft:
                 predictions = yield request
-                if len(predictions) != len(draft) + 1:
-                    raise RuntimeError("Invalid draft verification length")
-                for proposal, predicted in zip(draft, predictions[:-1], strict=True):
-                    if collect:
-                        predicted = predicted[0][0]
-                    if predicted in prompt.eos or proposal != predicted:
-                        break
-                    accepted += 1
+                accepted = _matched_draft(draft, predictions, prompt.eos, ranked=collect)
                 if collect:
                     rows.extend(predictions[:accepted])
                 if accepted < len(draft):
@@ -419,11 +452,14 @@ class Decoder:
             reuse = skipped
         if self.profile:
             prefilled_at = perf_counter()
+        retry, matched = (), 0
         if self.scorer:
             self.preview = None if state.commit else audio
             generated = self.scorer.generate(prefix, token, limit, self._advance)
         else:
             generated = list(draft[:accepted])
+            retry_limit = getattr(backend, "continuation_draft_limit", 0) if not collect else 0
+            remaining = draft[accepted:] if retry_limit else ()
             while True:
                 if collect:
                     rows.append(token)
@@ -433,6 +469,19 @@ class Decoder:
                 generated.append(token)
                 if len(generated) == limit:
                     break
+                if remaining and 2 <= len(generated) - accepted <= 3:
+                    # Keep space for the prediction following the verified rows.
+                    budget = min(retry_limit, limit - len(generated) - 1)
+                    retry = _resume_draft(remaining, token, budget)
+                    if retry:
+                        predictions = yield LMRequest(self.cache, (), None, (token,), retry)
+                        matched = _matched_draft(retry, predictions, prompt.eos)
+                        generated.extend(retry[:matched])
+                        if matched < len(retry):
+                            backend.crop(self.cache, text_start + len(prefix) + len(generated))
+                        token = predictions[matched]
+                        remaining = ()
+                        continue
                 token = yield LMRequest(self.cache, (), None, (token,), **kwargs)
 
         # A capped final prediction has no corresponding KV entry yet.
@@ -504,6 +553,8 @@ class Decoder:
             result.changed,
             result.search_ms,
             fusion_stats,
+            len(retry),
+            matched,
         )
 
     def _advance(self, token):

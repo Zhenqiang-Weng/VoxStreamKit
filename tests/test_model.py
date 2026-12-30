@@ -30,7 +30,7 @@ def recording():
     scope="module", params=os.getenv("QWEN_ASR_STREAMKIT_TEST_DEVICES", "auto").split(",")
 )
 def backend(request):
-    if request.param in ("mlx-m4", "mlx-tiles", "mlx-compact"):
+    if request.param in ("mlx-m4", "mlx-tiles", "mlx-compact", "mlx-experimental", "mlx-ring"):
         return load_backend(
             MODEL,
             backend="mlx",
@@ -39,6 +39,8 @@ def backend(request):
             m4_fusion=request.param == "mlx-m4",
             m4_int8_tiles=request.param == "mlx-tiles",
             m4_compact=request.param == "mlx-compact",
+            m4_experimental=request.param == "mlx-experimental",
+            m4_ring=request.param == "mlx-ring",
         )
     if request.param == "mlx":
         return load_backend(MODEL, backend="mlx", mlx_cache_mib=128)
@@ -353,6 +355,10 @@ def test_real_draft_verification_and_rejection(backend, recording):
     assert rejected.tokens == base.tokens
     assert rejected.accepted_tokens == 0
     assert rejected.draft_tokens == len(draft)
+    if not getattr(backend, "continuation_draft_limit", 0):
+        assert rejected.retry_tokens == 0
+    elif len(draft) == 4 and alternate[0] != draft[1]:
+        assert rejected.retry_tokens == rejected.retry_accepted == 2
 
 
 def test_real_branch_batch_matches_replay_and_keeps_parent(backend, recording):

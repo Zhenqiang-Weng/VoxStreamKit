@@ -6,7 +6,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from time import perf_counter
+from time import perf_counter, thread_time
 
 import numpy as np
 
@@ -31,6 +31,7 @@ class _Job:
     arrived: float = field(default_factory=perf_counter)
     timing: RoundTiming | None = None
     rollover: bool = False
+    closing_window: bool = False
     prepare: bool = False
     prepare_by: float = float("inf")
 
@@ -55,6 +56,8 @@ class Session:
         self.dispatched = False
         self.timing = None
         self.next_due = 0.0
+        self.next_rollover = False
+        self.next_confirm = False
         self.background_time = 0.0
 
     async def _submit(self, pcm, received_at=None):
@@ -123,6 +126,9 @@ class DynamicBatcher:
         self.wait_ms = wait_ms
         self.warmup = warmup
         self.trace_latency = trace_latency
+        self.loop_timer = None
+        self.max_loop_lag = 0.0
+        self.max_send = 0.0
         if latency_guard not in (None, "strict", "adaptive"):
             raise ValueError("Choose strict or adaptive latency protection")
         self.latency_guard = latency_guard
@@ -145,14 +151,22 @@ class DynamicBatcher:
         self.encoder_histogram = Counter()
         self.mixed = 0
         self.priority_steps = 0
+        self.protected_steps = 0
+        self.long_mixed = 0
         self.consecutive_priority = 0
         self.name = ""
 
     def _load(self):
         self.model = self.loader()
+        self.m4_experimental = bool(getattr(self.model, "m4_experimental", False))
+        self.m4_ring = bool(getattr(self.model, "m4_ring", False))
+        self.ring_guard = self.m4_ring and self.latency_guard == "adaptive"
+        self.adaptive_slots = self.latency_guard == "adaptive" and self.m4_experimental
         if self.max_batch_size > 1 and not hasattr(self.model, "forward_batch"):
             raise ValueError("This backend needs --max-batch-size 1")
         if self.warmup:
+            if hasattr(self.model, "warmup_attention"):
+                self.model.warmup_attention()
             stream = Stream(self.model, self.config)
             stream.feed(np.zeros(self.config.chunk_ms * SAMPLE_RATE // 1000, np.float32))
             stream.finish()
@@ -162,16 +176,29 @@ class DynamicBatcher:
         try:
             self.name = await asyncio.get_running_loop().run_in_executor(self.pool, self._load)
             self.task = asyncio.create_task(self._schedule())
+            if self.trace_latency:
+                self._sample_loop()
             return self
         except BaseException:
             self.pool.shutdown()
             raise
+
+    def _sample_loop(self):
+        # Measure event loop delays independently of socket traffic and GPU work.
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        if self.loop_timer is not None:
+            self.max_loop_lag = max(self.max_loop_lag, now - self.loop_timer.when())
+        self.loop_timer = loop.call_at(now + 0.020, self._sample_loop)
 
     def _unload(self):
         self.streams.clear()
         self.model = None
 
     async def __aexit__(self, *args):
+        if self.loop_timer is not None:
+            self.loop_timer.cancel()
+            self.loop_timer = None
         for session in list(self.sessions):
             session.close()
         self.task.cancel()
@@ -223,8 +250,14 @@ class DynamicBatcher:
             preparation_failures=self.preparation_failures,
             latency_guard=bool(self.latency_guard),
             guard_policy=self.latency_guard,
+            m4_experimental=self.m4_experimental,
+            m4_ring=self.m4_ring,
+            protected_decode_steps=self.protected_steps,
+            long_mixed_batches=self.long_mixed,
             deadline_preparations=self.deadline_preparations,
             trace_latency=self.trace_latency,
+            max_loop_lag_ms=round(self.max_loop_lag * 1000, 4),
+            max_ws_send_ms=round(self.max_send * 1000, 4),
             deferred_preparations=self.deferred_preparations,
             foreground_audio_tokens=self.foreground_tokens,
         )
@@ -233,6 +266,8 @@ class DynamicBatcher:
         # Only this worker touches the Stream objects. Advance each generator
         # to the next LM boundary, allowing its neighbours to finish on any step.
         start = perf_counter()
+        if self.trace_latency:
+            cpu_start = thread_time()
         batch_rebuild = 0.0
         for job in jobs:
             if job.session.closed:
@@ -247,8 +282,10 @@ class DynamicBatcher:
                         if job.timing:
                             job.timing.background = job.session.background_time
                         job.session.background_time = 0.0
-                        if self.latency_guard:
+                        if self.latency_guard and not (self.adaptive_slots or self.ring_guard):
                             # Finish a missed idle slot independently of the new LM prefill.
+                            # The M4 experiment folds any missing suffix into the first forward
+                            # so all lanes avoid waiting on a separate device sync.
                             n, duration = self._prepare(job.session)
                             batch_rebuild += duration
                             self.foreground_tokens += n
@@ -259,6 +296,7 @@ class DynamicBatcher:
                         stream.finish_steps() if job.pcm is None else stream.feed_steps(job.pcm)
                     )
                     job.advance()
+                    job.closing_window = stream.rollover_due
                 except Exception as exc:
                     job.error = exc
         # A continuation can share the LM call with a newly encoded stream.
@@ -268,6 +306,16 @@ class DynamicBatcher:
             self._forward(encoding, self.model.encode_batch)
         ready = [j for j in jobs if isinstance(j.request, LMRequest) and not j.session.closed]
         mixed = len({j.request.audio is None for j in ready}) > 1
+        long_mixed = (
+            mixed
+            and sum(
+                len(r.head) + len(r.audio) + len(r.text) + len(r.draft)
+                for r in (job.request for job in ready)
+                if r.audio is not None
+            )
+            >= 48
+        )
+        self.long_mixed += int(long_mixed)
         if ready:
             self._forward(ready, getattr(self.model, "forward_batch", None))
         for job in jobs:
@@ -280,10 +328,19 @@ class DynamicBatcher:
                     if stream.rollover_due and job.session.next_due:
                         job.prepare_by = job.session.next_due
         if self.trace_latency:
+            cpu = thread_time() - cpu_start
             end = perf_counter()
             for job in jobs:
                 if job.timing:
-                    job.timing.step(start, end, batch_rebuild, self.last_preparation)
+                    job.timing.step(
+                        start,
+                        end,
+                        batch_rebuild,
+                        self.last_preparation,
+                        cpu=cpu,
+                        mixed=mixed,
+                        long_mixed=long_mixed,
+                    )
         return len(ready), mixed, len(encoding)
 
     def _forward(self, ready, batched):
@@ -328,7 +385,10 @@ class DynamicBatcher:
                 # Deferring behind a fresh batch can leave too little time before
                 # this stream rolls. Reserve the last idle slot for that overlap.
                 deadline = min(self.preparations.values())
-                if deadline <= due + self.urgent_after + self.prepare_budget:
+                fits = not (self.adaptive_slots or self.ring_guard) or (
+                    now + self.prepare_budget <= deadline
+                )
+                if fits and deadline <= due + self.urgent_after + self.prepare_budget:
                     self.deadline_preparations += 1
                     return
             self.deferred_preparations += 1
@@ -384,23 +444,32 @@ class DynamicBatcher:
                 return
 
     def _take_jobs(self):
-        # Avoid charging a nearly finished update for a whole new prefill. Bound
-        # priority to two token steps so even long utterances cannot starve arrivals.
-        if (
+        # One mixed batch can cost several decode-only steps. Bound both the
+        # number of priority steps and how long a fresh input can be bypassed.
+        adaptive = self.adaptive_slots
+        if self.ring_guard and self.max_batch_size > 1:
+            priority = self._protect_decode()
+            if priority:
+                return priority
+        elif (
             self.max_batch_size > 1
-            and self.consecutive_priority < 2
+            and self.consecutive_priority < (5 if adaptive else 2)
             and any(j.steps is None for j in self.queue.values())
         ):
-            threshold = perf_counter() - self.urgent_after
+            now = perf_counter()
+            chunk = self.config.chunk_ms / 1000
+            threshold = now - (0.35 * chunk if adaptive else self.urgent_after)
+            oldest = now - (0.40 * chunk if adaptive else self.urgent_after)
             overdue_input = self.latency_guard and any(
-                j.steps is None and j.arrived <= threshold for j in self.queue.values()
+                j.steps is None and (j.arrived <= oldest or (adaptive and j.session.next_rollover))
+                for j in self.queue.values()
             )
             urgent = [
                 j
                 for j in self.queue.values()
                 if j.steps is not None
                 and not overdue_input
-                and (j.rollover or j.arrived <= threshold)
+                and (j.rollover or j.arrived <= threshold or (adaptive and j.closing_window))
                 and not j.future.done()
             ][: self.max_batch_size]
             if urgent:
@@ -427,6 +496,49 @@ class DynamicBatcher:
                 jobs.append(job)
         return jobs
 
+    def _protect_decode(self):
+        """Decide before paying for the encoder. Never split a live forward."""
+        waiting, decoding = [], []
+        for job in self.queue.values():
+            if not job.future.done():
+                (waiting if job.steps is None else decoding).append(job)
+        if not waiting or not decoding:
+            return []
+        now = perf_counter()
+        interval = self.config.chunk_ms / 1000
+        # A confirmation replays the text prefix. A new window can also have
+        # retained audio to replay. Limit how often a fresh input can be skipped.
+        heavy = len(waiting) > 1 or any(
+            j.session.next_confirm or j.session.next_rollover or j.pcm is None for j in waiting
+        )
+        oldest = min(j.arrived for j in waiting)
+        active = min(j.arrived for j in decoding)
+        # Leave an older confirmation a final chance to finish before paying
+        # another long prefill. Preserve at least 60% of a new input's budget.
+        urgent = any(
+            j.session.next_confirm
+            and now - j.arrived >= 0.5 * interval
+            and oldest - j.arrived >= 0.15 * interval
+            for j in decoding
+        )
+        if now - oldest >= (0.40 if urgent else 0.25) * interval or self.consecutive_priority >= (
+            6 if urgent else 4
+        ):
+            return []
+        if active > oldest or not (
+            heavy
+            or now - active >= 0.35 * interval
+            or any(j.session.next_confirm or j.rollover or j.closing_window for j in decoding)
+        ):
+            return []
+        self.protected_steps += int(heavy)
+        self.priority_steps += 1
+        self.consecutive_priority += 1
+        chosen = decoding[: self.max_batch_size]
+        for job in chosen:
+            self.queue.pop(job.session)
+        return chosen
+
     async def _dispatch(self):
         if self.wait_ms and self.queue:
             await self._coalesce()
@@ -452,6 +564,13 @@ class DynamicBatcher:
             if job.error is not None:
                 job.future.set_exception(job.error)
             elif job.result is not None:
+                job.session.next_rollover = job.closing_window
+                if self.ring_guard and job.result:
+                    cfg = job.session.config
+                    end = job.result[-1].end_ms
+                    job.session.next_confirm = (end + cfg.chunk_ms) % (
+                        cfg.commit_ms or cfg.chunk_ms
+                    ) == 0
                 if job.prepare:
                     self.preparations[job.session] = job.prepare_by
                 job.future.set_result(job.result)

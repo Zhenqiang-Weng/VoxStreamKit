@@ -45,6 +45,11 @@ def parser() -> argparse.ArgumentParser:
         help="Share M4 INT8 tiles across prefill and token decoding",
     )
     p.add_argument(
+        "--m4-ring",
+        action="store_true",
+        help="Use M4 circular KV and blocked attention (implies --m4-compact)",
+    )
+    p.add_argument(
         "--sentence-guard",
         action="store_true",
         help="Delay up to two tokens after sentence boundaries",
@@ -190,11 +195,14 @@ def run(args: argparse.Namespace) -> None:
         m4_fusion=args.m4_fusion,
         m4_int8_tiles=args.m4_int8_tiles,
         m4_compact=args.m4_compact,
+        m4_ring=args.m4_ring,
         mlx_cache_mib=args.mlx_cache_mib,
         language=args.language,
         context=args.context,
     )
     if args.warmup or args.mic:
+        if args.m4_ring:
+            backend.warmup_attention()
         silence = np.zeros(config.chunk_ms * SAMPLE_RATE // 1000, dtype=np.float32)
         Stream(backend, config).feed(silence)
     print(f"{backend.name} ready in {perf_counter() - start:.2f}s", file=sys.stderr)

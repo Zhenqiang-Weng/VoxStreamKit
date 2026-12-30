@@ -1,0 +1,19 @@
+{
+  "switches": 2,
+  "slots": 1,
+  "capacities": [
+    544
+  ],
+  "peak_offset": 386,
+  "layer_pair_checks": 11788,
+  "pointer_pair_changes": 0,
+  "retry_tokens": 9,
+  "retry_accepted": 6,
+  "origins": [
+    0,
+    288,
+    416
+  ],
+  "wrapped": 165,
+  "grows": 0
+}

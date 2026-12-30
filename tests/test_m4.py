@@ -11,11 +11,43 @@ from qwen_asr_streamkit.cli import parser
 def test_cli_keeps_m4_opt_in():
     assert not parser().parse_args(["in.wav"]).m4_fusion
     assert not parser().parse_args(["in.wav"]).m4_int8_tiles
+    assert not parser().parse_args(["in.wav"]).m4_ring
+    assert parser().parse_args(["in.wav", "--m4-ring"]).m4_ring
     assert parser().parse_args(["in.wav", "--m4-int8-tiles"]).m4_int8_tiles
     opts = parser().parse_args(["in.wav", "--m4-compact", "--sentence-guard", "--zh-numbers"])
     assert opts.m4_compact and opts.sentence_guard and opts.zh_numbers
     opts = parser().parse_args(["in.wav", "--backend", "mlx", "--mlx-bits", "8", "--m4-fusion"])
     assert opts.m4_fusion and opts.mlx_bits == 8
+
+
+@pytest.mark.skipif(
+    "mlx-compact" not in os.getenv("QWEN_ASR_STREAMKIT_TEST_DEVICES", "").split(","),
+    reason="Requires the opt-in M4 Metal runtime",
+)
+def test_window_storage_recycles_lengths_but_never_truncates_a_long_prompt():
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+
+    from qwen_asr_streamkit.backends.mlx_backend import MLXBackend
+
+    model = MLXBackend.__new__(MLXBackend)
+    model.compact = True
+    model.m4_experimental = True
+    model.lm = SimpleNamespace(layers=[None])
+    cache = model.new_cache()
+    layer = cache[0]
+    prefix = mx.ones((1, 8, 512, 128), mx.float16)
+    layer.update_and_fetch(prefix, prefix)
+    assert layer.keys.shape[2] == 512
+    assert model.recycle_cache(cache) is cache and layer.offset == 0
+    fresh = mx.zeros((1, 8, 2, 128), mx.float16)
+    k, v = layer.update_and_fetch(fresh, fresh)
+    assert mx.array_equal(k, fresh).item() and mx.array_equal(v, fresh).item()
+    k, v = layer.update_and_fetch(prefix, prefix)
+    assert layer.offset == k.shape[2] == v.shape[2] == 514
+    assert mx.array_equal(k[..., 2:, :], prefix).item()
+    assert model.recycle_cache(cache) is None
 
 
 @pytest.mark.parametrize(("backend", "bits"), [("torch", 8), ("mlx", 4), ("mlx", None)])
@@ -28,6 +60,12 @@ def test_m4_rejects_wrong_runtime_or_quantization_before_importing_mlx(tmp_path,
         load_backend(tmp_path, backend=backend, mlx_bits=bits, m4_int8_tiles=True)
     with pytest.raises(ValueError, match="m4-compact"):
         load_backend(tmp_path, backend=backend, mlx_bits=bits, m4_compact=True)
+    with pytest.raises(ValueError, match="m4-experimental"):
+        load_backend(tmp_path, backend=backend, mlx_bits=bits, m4_experimental=True)
+    with pytest.raises(ValueError, match="m4-ring"):
+        load_backend(tmp_path, backend=backend, mlx_bits=bits, m4_ring=True)
+    with pytest.raises(ValueError, match="Choose"):
+        load_backend(tmp_path, backend=backend, mlx_bits=bits, m4_ring=True, m4_experimental=True)
 
 
 @pytest.mark.skipif(

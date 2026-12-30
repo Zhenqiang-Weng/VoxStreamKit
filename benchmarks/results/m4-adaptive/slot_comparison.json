@@ -1,0 +1,30 @@
+{
+  "rounds": 205,
+  "switches": 2,
+  "warmup": 6,
+  "changed_ms": [],
+  "same_final": true,
+  "growing": {
+    "mean_ms": 42.355,
+    "p50_ms": 41.843,
+    "p95_ms": 77.386,
+    "preparation_ms": [
+      20.905,
+      23.022,
+      24.98,
+      25.235
+    ]
+  },
+  "recycled": {
+    "mean_ms": 42.349,
+    "p50_ms": 41.91,
+    "p95_ms": 76.793,
+    "preparation_ms": [
+      22.181,
+      22.857,
+      23.255,
+      23.659
+    ]
+  },
+  "paired_median_delta_ms": -0.136
+}

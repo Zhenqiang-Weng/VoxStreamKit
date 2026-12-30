@@ -1,3 +1,4 @@
+import json
 from collections import Counter
 
 import pytest
@@ -6,7 +7,9 @@ from benchmarks.score_soak import concurrency, quality, report, timing, turnover
 
 pytest.importorskip("websockets.asyncio.client")
 from benchmarks import m4_fusion
+from benchmarks.gc_probe import extract
 from benchmarks.m4_fusion import overlap_times
+from benchmarks.score_adaptive import outliers, ring_stats, validate_trace
 from benchmarks.score_alignment_soak import handoff_metrics, matched_rounds, schedule
 from benchmarks.score_rollover_soak import paired_previews, preview_summary
 from benchmarks.score_tail_soak import account, first_previews
@@ -14,10 +17,20 @@ from benchmarks.soak import RATE, plan, score, transport_times
 from qwen_asr_streamkit.latency import RoundTiming
 
 
+def test_gc_probe_uses_shared_clock_and_excludes_startup_and_teardown(tmp_path):
+    (tmp_path / "service.log").write_text(
+        "gc_pause 9.01 9.02 2\nINFO: ready\ngc_pause 12.5 12.503 1\ngc_pause 610 610.1 2\n"
+    )
+    extract(tmp_path, 10)
+    assert json.loads((tmp_path / "gc_pauses.json").read_text()) == [
+        {"start_ms": 2500, "duration_ms": 3.0, "generation": 1}
+    ]
+
+
 def test_shared_batch_latency_is_disjoint_and_reconciles_with_the_client_clock():
     trace = RoundTiming(1.002, 1.010, background=0.040, rebuild=0.020, rebuilt_tokens=52)
-    trace.step(1.030, 1.095, 0.025, (0.990, 1.020))
-    trace.step(1.100, 1.130, 0.010, None)
+    trace.step(1.030, 1.095, 0.025, (0.990, 1.020), cpu=0.012, mixed=True)
+    trace.step(1.100, 1.130, 0.010, None, cpu=0.003, mixed=True, long_mixed=True)
     event = dict(timing=trace.payload(2, 1.135), replayed_audio=0)
     extra = transport_times(event, 1, 1, 1.140)
     row = dict(
@@ -34,6 +47,18 @@ def test_shared_batch_latency_is_disjoint_and_reconciles_with_the_client_clock()
     assert row["dispatch_in_kv_ms"] == 10 and row["background_kv_ms"] == 40
     assert row["kv_ms"] == 20 and row["peer_kv_ms"] == 15
     assert row["prefill_ms"] == 38 and row["decode_ms"] == 20
+    assert row["worker_cpu_ms"] == 15
+    assert row["mixed_steps"] == 1 and row["mixed_decode_ms"] == 20
+    assert row["long_mixed_steps"] == 1 and row["long_mixed_decode_ms"] == 20
+    assert validate_trace(row) == 0
+    with pytest.raises(ValueError, match="Mixed continuation"):
+        validate_trace(dict(row, mixed_decode_ms=21))
+    with pytest.raises(ValueError, match="Invalid long prefill count"):
+        validate_trace(dict(row, long_mixed_steps=2))
+    with pytest.raises(ValueError, match="Long prefill exceeds"):
+        validate_trace(dict(row, long_mixed_decode_ms=21))
+    with pytest.raises(ValueError, match="Invalid continuation draft"):
+        validate_trace(dict(row, retry_tokens=2, retry_accepted=3))
     handoff = dict(session=0, lane=2, ordinal=0, end_ms=24000, compute_ms=2, prepared_audio=104)
     samples = first_previews([handoff], [row])
     assert samples[2, 0, 24200]["background_tokens"] == 52
@@ -44,6 +69,52 @@ def test_shared_batch_latency_is_disjoint_and_reconciles_with_the_client_clock()
     with pytest.raises(ValueError, match="common monotonic"):
         transport_times(event, 1, 1, 0.4)
     assert transport_times({}, 1, 1, 2) == {}
+
+
+def test_ring_threshold_uses_unrounded_latency_counts():
+    initial = dict(
+        m4_ring=True,
+        m4_ring_tiled=3,
+        m4_ring_wrapped=0,
+        m4_ring_grows=0,
+        protected_decode_steps=0,
+        priority_steps=0,
+        long_mixed_batches=0,
+        mixed_prefill_decode_batches=0,
+    )
+    run = dict(before=initial, after=dict(initial, m4_ring_tiled=5, m4_ring_wrapped=1))
+    row = dict(mixed_steps=0, long_mixed_steps=0, lag_ms=200)
+    clock = dict.fromkeys(range(1000), row)
+    clock[0] = dict(row, mixed_steps=1, long_mixed_steps=1, long_mixed_decode_ms=64, lag_ms=201)
+    result = ring_stats(run, clock)
+    assert result["within_target"] and result["long_mixed"]["late"] == 1
+    assert result["counters"]["m4_ring_tiled"] == 2
+    del clock[1]
+    assert not ring_stats(run, clock)["within_target"]
+    with pytest.raises(ValueError, match="circular attention"):
+        ring_stats(dict(before=initial, after=initial), clock)
+
+
+def test_deadline_audit_keeps_new_misses_and_unmatched_exits():
+    trace = RoundTiming(0, 0)
+    trace.step(0, 0.1, 0, None)
+    event = dict(timing=trace.payload(0, 0.1), replayed_audio=0)
+
+    def row(lag):
+        return dict(
+            **transport_times(event, 0, 0, lag / 1000),
+            lag_ms=lag,
+            send_lag_ms=0,
+            due_ms=2400,
+            confirm=0,
+        )
+
+    previous = {(0, 3, 200): row(201), (2, 1, 200): row(200), (3, 3, 400): row(218)}
+    current = {(0, 3, 200): row(200), (2, 1, 200): row(213)}
+    a, b, c = outliers(previous, current)
+    assert a["previous_late"] and not a["current_late"]
+    assert not b["previous_late"] and b["current_late"]
+    assert c["previous_late"] and "current_lag_ms" not in c
 
 
 def test_four_stream_verification_excludes_every_development_recording(monkeypatch):

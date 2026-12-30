@@ -1,0 +1,211 @@
+{
+  "previous": {
+    "updates": 11843,
+    "p50_ms": 59.43,
+    "p95_ms": 131.0,
+    "p99_ms": 164.71,
+    "max_ms": 335.02,
+    "late": 22,
+    "late_pct": 0.186,
+    "preview_p95_ms": 120.4,
+    "confirm_p95_ms": 153.01,
+    "send_p99_ms": 1.13,
+    "footprint_avg_mib": 1635.43,
+    "footprint_peak_mib": 1865.02,
+    "rss_avg_mib": 664.6,
+    "rss_peak_mib": 1028.53,
+    "opened": 86,
+    "scored": 62,
+    "chars": 6716,
+    "errors": 686,
+    "cer_pct": 10.214
+  },
+  "current": {
+    "updates": 11841,
+    "p50_ms": 64.09,
+    "p95_ms": 129.55,
+    "p99_ms": 177.74,
+    "max_ms": 369.6,
+    "late": 70,
+    "late_pct": 0.591,
+    "preview_p95_ms": 122.29,
+    "confirm_p95_ms": 148.16,
+    "send_p99_ms": 1.22,
+    "footprint_avg_mib": 1818.04,
+    "footprint_peak_mib": 2064.86,
+    "rss_avg_mib": 612.8,
+    "rss_peak_mib": 1024.94,
+    "opened": 86,
+    "scored": 62,
+    "chars": 6716,
+    "errors": 686,
+    "cer_pct": 10.214
+  },
+  "matched": {
+    "matched": 11841,
+    "previous_only": 2,
+    "previous_p95_ms": 131.01,
+    "current_only": 0,
+    "current_p95_ms": 129.55,
+    "median_delta_ms": 0.46
+  },
+  "previous_first": {
+    "updates": 85,
+    "p50_ms": 56.64,
+    "p95_ms": 99.49,
+    "p99_ms": 128.92,
+    "max_ms": 170.64,
+    "late": 0,
+    "late_pct": 0.0
+  },
+  "current_first": {
+    "updates": 85,
+    "p50_ms": 67.88,
+    "p95_ms": 118.44,
+    "p99_ms": 152.2,
+    "max_ms": 194.18,
+    "late": 0,
+    "late_pct": 0.0,
+    "background_tokens": {
+      "104": 41,
+      "52": 44
+    },
+    "fused_replays": 44,
+    "stages": {
+      "send_lag_ms": {
+        "p50": 0.36,
+        "p95": 1.08,
+        "p99": 1.1,
+        "p100": 1.11
+      },
+      "ingress_ms": {
+        "p50": 0.3,
+        "p95": 2.92,
+        "p99": 12.06,
+        "p100": 17.31
+      },
+      "backlog_ms": {
+        "p50": 0.05,
+        "p95": 0.09,
+        "p99": 6.38,
+        "p100": 38.78
+      },
+      "dispatch_ms": {
+        "p50": 7.7,
+        "p95": 42.01,
+        "p99": 55.14,
+        "p100": 60.14
+      },
+      "requeue_ms": {
+        "p50": 0.0,
+        "p95": 0.39,
+        "p99": 0.57,
+        "p100": 0.7
+      },
+      "peer_kv_ms": {
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0,
+        "p100": 0.0
+      },
+      "kv_ms": {
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0,
+        "p100": 0.0
+      },
+      "handoff_ms": {
+        "p50": 0.52,
+        "p95": 0.79,
+        "p99": 1.13,
+        "p100": 1.46
+      },
+      "prefill_ms": {
+        "p50": 43.72,
+        "p95": 74.34,
+        "p99": 98.41,
+        "p100": 127.19
+      },
+      "decode_ms": {
+        "p50": 0.0,
+        "p95": 25.74,
+        "p99": 49.16,
+        "p100": 58.85
+      },
+      "publish_ms": {
+        "p50": 0.44,
+        "p95": 1.11,
+        "p99": 1.84,
+        "p100": 3.56
+      },
+      "return_ms": {
+        "p50": 0.27,
+        "p95": 0.59,
+        "p99": 13.55,
+        "p100": 38.36
+      },
+      "queue_ms": {
+        "p50": 7.77,
+        "p95": 48.84,
+        "p99": 61.24,
+        "p100": 66.72
+      },
+      "response_ms": {
+        "p50": 0.73,
+        "p95": 1.82,
+        "p99": 14.11,
+        "p100": 38.72
+      },
+      "background_kv_ms": {
+        "p50": 27.58,
+        "p95": 52.12,
+        "p99": 55.19,
+        "p100": 55.19
+      },
+      "dispatch_in_kv_ms": {
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0,
+        "p100": 0.0
+      }
+    }
+  },
+  "changed_errors": [],
+  "changed_cuts": 0,
+  "previous_misses_matched": {
+    "updates": 22,
+    "p50_ms": 117.43,
+    "p95_ms": 172.23,
+    "p99_ms": 328.42,
+    "max_ms": 369.6,
+    "late": 1,
+    "late_pct": 4.545
+  },
+  "new_misses": 69,
+  "long_decode": {
+    "updates": 66,
+    "p50_ms": 132.86,
+    "p95_ms": 250.01,
+    "p99_ms": 344.13,
+    "max_ms": 369.6,
+    "late": 8,
+    "late_pct": 12.121
+  },
+  "previous_long_decode_matched": {
+    "updates": 119,
+    "p50_ms": 126.5,
+    "p95_ms": 233.96,
+    "p99_ms": 324.7,
+    "max_ms": 369.6,
+    "late": 10,
+    "late_pct": 8.403
+  },
+  "previous_long_decode_retried": 78,
+  "mixed_misses": 44,
+  "retry_rounds": 179,
+  "retry_tokens": 447,
+  "retry_accepted": 259,
+  "worker_cpu_p50_ms": 14.68,
+  "worker_cpu_p95_ms": 33.41,
+  "max_accounting_error_ms": 0.0007
+}

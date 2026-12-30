@@ -441,6 +441,30 @@ def test_invalid_commit_interval(interval):
         StreamConfig(chunk_ms=500, commit_ms=interval)
 
 
+def test_recycled_kv_slots_swap_without_reusing_stale_prefix():
+    backend = Spy(*[b"x"] * 10)
+    backend.prefill_audio_kv = lambda c, head, audio: c.extend((*head, *audio[:, 0]))
+
+    def reset(cache):
+        cache.clear()
+        return cache
+
+    backend.recycle_cache = reset
+    cfg = StreamConfig(segment_ms=3000, overlap_ms=1000, fast_rollover=True)
+    stream = Stream(backend, cfg)
+    for i in range(1, 10):
+        events = stream.feed(np.zeros(16000))
+        if len(events) > 1:
+            assert events[0].handoff.prepared_audio == 1
+            assert events[1].stats.replayed_audio == 0
+            assert backend.prefills[-1][:6] == [1, 2, 100 + i - 1, 100 + i, 3, 4]
+        if i in (3, 5, 7):
+            assert stream.prepare_overlap() == 1
+    assert len(backend.caches) == 2
+    assert backend.caches[0] == []
+    assert backend.caches[1] == [1, 2, 107, 108, 109]
+
+
 class DraftSpy(Spy):
     """Return scripted greedy predictions, including garbage after a mismatch."""
 
@@ -451,9 +475,13 @@ class DraftSpy(Spy):
 
     def verify_draft(self, cache, head, audio, text, draft):
         assert self.caches[-1] is cache
-        cache.extend((*head, *audio[:, 0], *text, *draft))
+        if audio is None:
+            assert not head and len(text) == 1
+            cache.extend((*text, *draft))
+        else:
+            cache.extend((*head, *audio[:, 0], *text, *draft))
+            self.output = iter(next(self.script))
         self.drafts.append(draft)
-        self.output = iter(next(self.script))
         values = []
         for i in range(len(draft) + 1):
             token = next(self.output, 0)
@@ -485,6 +513,43 @@ def test_draft_mismatch_eos_and_cache_rollback(suffix, accepted):
         assert backend.resumed[0] == (1, 2, 101, 102, 3, 4, *suffix[:accepted])
     assert backend.caches == [[1, 2, 101, 102]]
     assert stream.finish()[0].text == suffix.decode()
+
+
+@pytest.mark.parametrize(
+    ("suffix", "retry", "matched"),
+    [
+        (b"xabcdef", b"bcd", 3),
+        (b"axbcdef", b"cde", 3),
+        (b"axcdef", b"def", 3),
+        (b"axxcdef", b"def", 3),
+        (b"axcdyz", b"def", 1),
+        (b"axc", b"def", 0),
+        (b"axzz", b"", 0),
+        (b"abcdef", b"", 0),
+    ],
+)
+def test_corrected_draft_is_reverified_once_under_live_kv(suffix, retry, matched):
+    backend = DraftSpy(b"abcdef", suffix)
+    backend.continuation_draft_limit = 3
+    stream = Stream(backend, StreamConfig(rollback_tokens=6, draft_tokens=8))
+    _, event = stream.feed(np.zeros(32000))
+    assert event.token_ids == tuple(suffix)
+    assert backend.drafts[1:] == ([tuple(retry)] if retry else [])
+    assert (event.stats.retry_tokens, event.stats.retry_accepted) == (len(retry), matched)
+    if suffix == b"axcdyz":
+        # Rejected e and f must be removed before the corrected y is appended.
+        assert backend.resumed[-2] == (1, 2, 101, 102, 3, 4, *b"axcd")
+    assert backend.caches == [[1, 2, 101, 102]]
+
+
+def test_retry_reserves_last_prediction_and_obeys_token_limit():
+    backend = DraftSpy(b"abcd", b"xabcdefg")
+    backend.continuation_draft_limit = 3
+    stream = Stream(backend, StreamConfig(rollback_tokens=4, draft_tokens=8, max_new_tokens=5))
+    _, event = stream.feed(np.zeros(32000))
+    assert event.token_ids == tuple(b"xabcd")
+    assert event.stats.retry_tokens == event.stats.retry_accepted == 2 and event.stats.limit_hit
+    assert backend.caches == [[1, 2, 101, 102]]
 
 
 def test_draft_only_replays_unconfirmed_suffix_and_never_crosses_a_handoff():

@@ -1,0 +1,22 @@
+[
+  {
+    "start_ms": 70026.3182,
+    "duration_ms": 2.0002,
+    "generation": 1
+  },
+  {
+    "start_ms": 164335.9979,
+    "duration_ms": 1.3912,
+    "generation": 0
+  },
+  {
+    "start_ms": 285028.8664,
+    "duration_ms": 1.1144,
+    "generation": 0
+  },
+  {
+    "start_ms": 355025.8747,
+    "duration_ms": 2.2483,
+    "generation": 1
+  }
+]

@@ -26,6 +26,8 @@ def load_backend(
     m4_fusion: bool = False,
     m4_int8_tiles: bool = False,
     m4_compact: bool = False,
+    m4_experimental: bool = False,
+    m4_ring: bool = False,
 ) -> Backend:
     from .mlx_pack import FILE
 
@@ -44,12 +46,20 @@ def load_backend(
                 "Packed MLX INT8 weights require MLX and 8 bits; use HF for other backends"
             )
         mlx_bits = 8
+    if m4_ring and m4_experimental:
+        raise ValueError("Choose --m4-ring or --m4-experimental")
+    m4_compact = m4_compact or m4_experimental or m4_ring
     m4_int8_tiles = m4_int8_tiles or m4_compact
     m4_fusion = m4_fusion or m4_int8_tiles
     if m4_fusion and (backend != "mlx" or mlx_bits != 8):
-        flag = (
-            "--m4-compact" if m4_compact else "--m4-int8-tiles" if m4_int8_tiles else "--m4-fusion"
-        )
+        if m4_ring:
+            flag = "--m4-ring"
+        elif m4_experimental:
+            flag = "--m4-experimental"
+        elif m4_compact:
+            flag = "--m4-compact"
+        else:
+            flag = "--m4-int8-tiles" if m4_int8_tiles else "--m4-fusion"
         raise ValueError(f"{flag} requires --backend mlx --mlx-bits 8")
 
     if backend == "mlx":
@@ -64,7 +74,13 @@ def load_backend(
                 raise ValueError("mlx_cache_mib must be non-negative")
             # Process-wide MLX allocator setting. Library callers must opt in.
             mx.set_cache_limit(mlx_cache_mib * 1024**2)
-        options = dict(m4_fusion=m4_fusion, m4_int8_tiles=m4_int8_tiles, m4_compact=m4_compact)
+        options = dict(
+            m4_fusion=m4_fusion,
+            m4_int8_tiles=m4_int8_tiles,
+            m4_compact=m4_compact,
+            m4_experimental=m4_experimental,
+            m4_ring=m4_ring,
+        )
         if packed:
             from concurrent.futures import ThreadPoolExecutor
 

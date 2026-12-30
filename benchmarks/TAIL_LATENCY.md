@@ -1,5 +1,7 @@
 # M4 四路转写的换窗长尾
 
+以下记录对应 v0.5.0。后续实验通过 `--m4-experimental` 单独开启，见[自适应调度复测](ADAPTIVE.md)。
+
 **两组都达到了换窗后首轮 P99 低于 200 ms 的目标。** 优先控制这项指标时，建议在原服务参数上加 `--latency-guard strict --mlx-wired-mib 1536`。严格让行的首轮 P99 为 **122.86 ms**，最大值 **128.77 ms**。自适应调度的首轮 P99 为 **128.92 ms**，全轮超时更少。两组终稿 CER 均为 **10.214%**。调度保护和 MLX 驻留预算都需显式开启。
 
 [原版](results/m4-rollover/lexical/summary.json) · [严格让行汇总](results/m4-tail/strict/summary.json) · [自适应汇总](results/m4-tail/adaptive/summary.json) · [严格让行逐次计时](results/m4-tail/strict/first_previews.csv) · [自适应逐次计时](results/m4-tail/adaptive/first_previews.csv)

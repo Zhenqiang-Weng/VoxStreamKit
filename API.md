@@ -117,7 +117,7 @@ qwen-asr-streamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
 
 在默认的 24 秒上下文中，MLX 工作线程会在第 20 秒和第 24 秒各得到一块已定稿的 4 秒音频。队列空闲时，它从新提示头开始，按顺序为这两块音频独立建立 KV。每次只处理一条流，之后重新检查前台请求。若时间不足，下一轮只重放尚未预建的音频。原窗口中受更早音频影响的 KV 会被丢弃。
 
-换窗前未确认的文本仅用作候选，首轮会在新上下文里重新验证。模型拒绝某个候选时，服务丢弃该位置及后续候选的 KV 并继续解码。调度器允许换窗后的续写优先执行至多两个解码步骤，其他已就绪的续写可一起合批。预览和确认节奏保持 200 ms 和 1000 ms。
+换窗前未确认的文本仅用作候选，首轮会在新上下文里重新验证。模型拒绝某个候选时，服务丢弃该位置及后续候选的 KV 并继续解码。默认调度器允许换窗后的续写优先执行至多两个解码步骤，其他已就绪的续写可一起合批。自适应模式另有等待上限，见下文。预览和确认节奏保持 200 ms 和 1000 ms。
 
 `/health` 和 WebSocket 的 `ready` 返回 `fast_rollover`。换窗时，`final` 事件中的 `handoff.prepared_audio` 表示实际采用的预建音频 token 数，默认模型完整预建为 104。`/health` 中的 `prepared_audio_tokens` 累计所有预建工作，包括随后断开的流。`preparation_failures` 记录预建失败次数。失败后服务从保留的音频投影重新计算。
 
@@ -135,8 +135,10 @@ qwen-asr-streamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
 
 - `--latency-guard strict` 从服务收到整块音频时计算等待时间，已积压的输入可以立即参与合批。下一块预计会在一次 KV 预建结束前到达时，调度器先等这块输入。没能提前完成的保留音频 KV 在换窗前单独补建。
 - `--latency-guard adaptive` 估算推迟一次的代价，按下一次换窗的先后顺序利用空闲时间。若让出当前空档可能赶不上换窗，就先完成紧迫的预建。已经排队的前台请求始终优先。省略模式名时使用 `adaptive`。音频 KV 预建需要 `--fast-rollover`。
+- `--m4-experimental` 启用 M4 INT8 双缓冲、短续写异步提交和贪心草稿重验，包含 `--m4-compact`。同时开启 `--latency-guard adaptive` 时会调整续写优先级，空档不足以完成预建时让行，来不及预建的部分随新音频合并重放，耗时计入预填充。单独使用 `adaptive` 仍在换窗前单独补建。实验配置在[两次四路压测](benchmarks/ADAPTIVE.md)中未稳定降低超时率，默认关闭。可通过 `/health` 的 `m4_experimental` 核对。
+- `--m4-ring` 在 M4 INT8 后端启用[环形 KV 和分块注意力](benchmarks/M4_RING.md)，同时启用 compact、短续写异步提交和贪心草稿重验。它与 `--m4-experimental` 互斥。两者都默认关闭。
 - `--mlx-wired-mib 1536` 在支持的 macOS 15 及以上版本给当前进程中的 MLX 设置 1536 MiB 内存驻留预算。该值不限制服务总内存，也无法保证全部权重驻留。服务退出时恢复原值。默认值 0 保持原有设置。
-- `--trace-latency` 在 WebSocket 常规音频更新中增加 `timing` 和 `replayed_audio`。不需要排查延迟时可以关闭，原有 `compute_ms` 字段保留。文件上传接口不发送这些分段计时。
+- `--trace-latency` 在 WebSocket 常规音频更新中增加 `timing`、`replayed_audio` 和二次草稿验证的提议数 `retry_tokens`、接受数 `retry_accepted`。不需要排查延迟时可以关闭，原有 `compute_ms` 字段保留。文件上传接口不发送这些分段计时。
 
 | `timing` 字段 | 计时范围 |
 | --- | --- |
@@ -147,11 +149,35 @@ qwen-asr-streamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
 | `handoff_ms` | 本路切换上下文的时间，与上一段 `final.handoff.compute_ms` 相同，只算一次 |
 | `prefill_ms` | 本批首步，包含编码、新音频和文字预填充、草稿验证及首个预测。若 `replayed_audio` 大于零，还包含合并重放的保留音频 |
 | `decode_ms`、`continuations` | 后续自回归批次总耗时及步数。首步即可结束时均为 0 |
+| `mixed_steps`、`mixed_decode_ms` | 本路续写与其他流新音频合批的步数和耗时。已经包含在 `continuations` 和 `decode_ms` 内 |
+| `long_mixed_steps`、`long_mixed_decode_ms` | 上一项中，新输入合计至少 48 个待投影位置的批次。含提示头、音频、新算的文字和草稿，排除直接插入的预览 KV。耗时含同批编码与当前流的计算，不能与 `mixed_decode_ms` 相加 |
+| `worker_cpu_ms` | 模型线程参与本轮所有批次的线程 CPU 时间。包含 Python 和本机库执行，不能用作 Python 独占耗时，也不加到墙钟时间中 |
 | `publish_ms` | 工作线程完成到服务准备发送，包含交接时先发送上一段定稿的时间 |
 | `background_kv_ms`、`dispatch_in_kv_ms` | 辅助统计。前者是提前进行的 KV 工作，后者是调度等待与后台预建的重叠部分，均不再加到本轮总耗时 |
 | `rebuilt_tokens` | 本路现场单独补建的音频 token 数。从 `handoff.prepared_audio` 减去此数可得到实际采用的后台预建量 |
 
-以上时间按请求实际经历的批次墙钟时间统计。共用同一批的不同流会看到重叠时间，不能跨流相加。服务端 `/health` 中的 `deferred_preparations`、`deadline_preparations` 和 `foreground_audio_tokens` 分别累计推迟预建、为临近换窗保留空档的次数和现场补建的 token 总数。
+以上时间按请求实际经历的批次墙钟时间统计。共用同一批的不同流会看到重叠时间，不能跨流相加。服务端 `/health` 中的 `deferred_preparations`、`deadline_preparations` 和 `foreground_audio_tokens` 分别累计推迟预建、为临近换窗保留空档的次数和现场补建的 token 总数。开启分段计时后，`max_loop_lag_ms` 记录服务启动后每 20 ms 定时回调相对计划时刻的最大迟到量，`max_ws_send_ms` 记录计时更新调用 `send_json` 的最长时间。客户端收到结果的时刻仍需在客户端记录。
+
+### M4 环形 KV 与短续写优先级
+
+~~~bash
+qwen-asr-streamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
+  --m4-ring --preview-cache --fast-rollover --batch-wait-ms 1 --max-batch-size 4 \
+  --latency-guard adaptive --mlx-wired-mib 1536 --trace-latency
+~~~
+
+服务默认每 200 ms 预览，每 1000 ms 确认。Python 用 `load_backend(..., backend="mlx", mlx_bits=8, m4_ring=True)`，文件转写也能加 `--m4-ring`。每路每层常规分配 544 个 KV 位置，预建时划出 128 个位置，用于从新提示头重建保留音频。任一侧超长会先独立扩容。确认轮仍按当前音频重新计算文字。
+
+只有服务端同时开启 `--latency-guard adaptive` 时才改变调度。预期要确认、换窗、结束或同时收到多路新输入时，调度器会优先处理比新输入更早到达的续写。普通续写最多连续优先 4 步，新输入等待满 50 ms 即重新参与合批。确认轮已耗时至少 100 ms，且比最早等待的新输入早到至少 30 ms 时，上限变为 6 步和 80 ms。阈值按块时长等比缩放。调度器只在两次前向之间检查，无法中断已提交的 Metal 工作。缺少的重叠音频随换窗首轮新输入一起计算。
+
+可用 `/health` 检查 `m4_ring`。计数器从服务启动时累计，比较一段时间时取前后差值。
+
+| 字段 | 含义 |
+| --- | --- |
+| `m4_ring_tiled`、`m4_ring_wrapped` | 使用分块或向量内核的请求数，其中跨环尾的请求数。按每次语言模型前向中的每路请求统计 |
+| `m4_ring_grows` | 原有空间不足、需要另行分配的请求数 |
+| `protected_decode_steps` | 遇到预计较重的新输入时选择单独续写的批次，包含在 `priority_steps` 中 |
+| `long_mixed_batches` | 实际有至少 48 个新预填充位置且含续写的批次。同一批可影响多条流 |
 
 ### 换窗时对齐文本
 
@@ -208,6 +234,10 @@ qwen-asr-streamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
 
 `/health` 的 `backend` 显示 `mlx/metal/int8+m4-fused+tiles+compact`。按每次语言模型前向的输入行数，1 至 4 行计入 `m4_vector_batches`，更多行计入 `m4_tiled_batches`，计数含预热。WebSocket 的 `ready` 和 `/health` 均返回 `sentence_guard` 与 `zh_numbers`。Python 通过 `load_backend(..., m4_compact=True)` 和 `StreamConfig(..., sentence_guard=True, zh_numbers=True)` 控制。
 
+通过 `--m4-experimental` 或 `load_backend(..., m4_experimental=True)` 启用的实验路径以 512 个位置为一档分配每层的 KV。快速换窗时，本路交替使用活动缓存和预建缓存。先取完旧窗的对齐信息，再清空旧缓存的逻辑长度供下次重建使用。注意力只读取有效区间，超出容量时继续扩容，换窗后释放过大的缓存。MLX 根据数据依赖决定能否复用底层存储。每个 512 位置的缓存跨 28 层合计约占 56 MiB，每路最多常驻两份常规长度的缓存。
+
+实验路径的贪心解码在首次草稿出现分歧后，如果接下来一两个预测重新对上旧后缀，就额外验证一次 2 至 3 个候选 token。模型逐位置核对，遇到不匹配或 EOS 就截断该处及其后的候选 KV。开启候选融合、局部复核或重打分时跳过这一步。
+
 数字显示只改变文本输出，无法修复听错的数字，也不保证跨分段合并数字。需要逐字原始转写时省略 `--zh-numbers`。详见[原始转写和数字显示的分项评分](benchmarks/M4_COMPACT.md)。
 
 ## WebSocket 流式转写
@@ -262,8 +292,9 @@ data: {"type":"partial","segment":0,"end_ms":2000,"text":"这。","stable_text":
 
 ## 动态批量解码
 
-[调度器](src/qwen_asr_streamkit/batching.py)在每次语言模型前向计算前重新选取已就绪的流。比如 A 正在续写，B 刚到一块音频，两者可以进入同一次前向。若 B 先生成结束符，它会立即返回该块结果并等待下一包，A 继续生成。此时新到的 C 可以加入下一批。尚未完成的流通常排回队尾。若续写已耗去本轮 65% 的时间预算，且有新音频准备加入，调度器允许最多连续两步优先处理快超时的续写，随后恢复轮转。取消后移除排队任务，已经提交给设备的计算允许结束，丢弃该路结果。
+[调度器](src/qwen_asr_streamkit/batching.py)在每次语言模型前向计算前重新选取已就绪的流。比如 A 正在续写，B 刚到一块音频，两者可以进入同一次前向。若 B 先生成结束符，它会立即返回该块结果并等待下一包，A 继续生成。此时新到的 C 可以加入下一批。尚未完成的流通常排回队尾。默认和 `strict` 模式下，若续写已耗去本轮 65% 的时间预算，且有新音频准备加入，调度器允许最多连续两步优先处理快超时的续写，随后恢复轮转。取消后移除排队任务，已经提交给设备的计算允许结束，丢弃该路结果。
 
+- 仅当 `--m4-experimental` 与 `--latency-guard adaptive` 同时启用时，在本轮已耗时达到块间隔的 35% 或到达换窗前后两轮时，允许优先续写至多 5 步。若有新音频已经等待了块间隔的 40%，或新输入是换窗首轮，就恢复普通合批。200 ms 的块对应 70 ms 和 80 ms 两个阈值，正在执行的批次不会被中断。
 - 模型由一个专用线程加载和调用。每路独立持有编码器状态、语言模型 KV、草稿、已确认文字和候选历史。MLX 会合并不同长度音频的编码器矩阵计算，注意力仍按录音隔离。语言模型批量执行预填充、草稿验证和逐 token 续写。
 - [MLX](src/qwen_asr_streamkit/backends/mlx_backend.py) 把本次各路有效 token 拼在一起做线性投影和前馈计算。每层按流分开应用旋转位置编码与因果注意力，直接写入各自缓存，避免把单个续写 token 补到最长输入长度。
 - [PyTorch](src/qwen_asr_streamkit/backends/torch_backend.py) 对历史左补齐、输入右补齐，通过独立的位置索引和掩码隔离各路，只写回有效 KV。MLX、MPS、CPU 有真实权重测试，CUDA 尚未实测。

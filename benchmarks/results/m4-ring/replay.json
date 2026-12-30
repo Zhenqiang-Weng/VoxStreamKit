@@ -1,0 +1,24 @@
+{
+  "rounds": 205,
+  "handoffs_ms": [
+    24200.0,
+    40200.0
+  ],
+  "changed_ms": [],
+  "same_final": true,
+  "tiled": 233,
+  "wrapped": 165,
+  "grows": 0,
+  "warmup": 6,
+  "compact": {
+    "p50_ms": 42.204,
+    "p95_ms": 75.912,
+    "p99_ms": 90.492
+  },
+  "ring": {
+    "p50_ms": 42.246,
+    "p95_ms": 70.315,
+    "p99_ms": 84.291
+  },
+  "median_delta_ms": -0.294
+}

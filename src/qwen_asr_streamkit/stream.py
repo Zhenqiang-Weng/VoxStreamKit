@@ -147,6 +147,8 @@ class Stats:
     beam_changed: bool = False
     beam_ms: float = 0.0
     fusion: FusionStats | None = None
+    retry_tokens: int = 0
+    retry_accepted: int = 0
 
 
 @dataclass(frozen=True)
@@ -532,6 +534,8 @@ class Stream:
             step.beam_changed,
             step.beam_ms,
             step.fusion,
+            step.retry_tokens,
+            step.retry_accepted,
         )
         self._last = Event(
             self._segment,

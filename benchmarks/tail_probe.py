@@ -42,6 +42,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, default=Path("models/Qwen3-ASR-0.6B-mlx-int8"))
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--m4-experimental", action="store_true")
+    parser.add_argument("--m4-ring", action="store_true")
     parser.add_argument(
         "--latency-guard", nargs="?", const="adaptive", choices=("adaptive", "strict")
     )
@@ -54,6 +56,8 @@ if __name__ == "__main__":
         args.out / "service.log",
         fast_rollover=True,
         trace_latency=True,
+        m4_experimental=args.m4_experimental,
+        m4_ring=args.m4_ring,
         latency_guard=args.latency_guard,
         mlx_wired_mib=args.mlx_wired_mib,
     ) as (url, _):

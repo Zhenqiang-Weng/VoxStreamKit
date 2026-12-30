@@ -85,6 +85,8 @@ M4 使用 MLX INT8 时还可加 `--m4-fusion` 开启[解码器算子融合](benc
 
 使用 `--m4-compact` 时，短续写与预填充共享一套交错权重，可省去 446.25 MiB 的副本。`--sentence-guard` 和 `--zh-numbers` 分别控制句首确认和中文数字显示。参见[使用方法](API.md#m4-单份权重与中文识别)和[四路 CER 对照](benchmarks/M4_COMPACT.md)。
 
+v0.6.0 新增可选的 `--m4-ring`，让活动窗口与预建窗口共享环形 KV 存储，跨环尾时用 Metal 分块注意力。配合 `--latency-guard adaptive`，在一次 M4 四路 10 分钟压测中，超过 200 ms 的更新从 22 轮降到 3 轮，超时率从 0.186% 降至 0.025%，终稿 CER 均为 10.214%。换窗首轮 P95 增加 15.16 ms，进程平均内存增加约 100 MiB。参见[服务命令](API.md#m4-环形-kv-与短续写优先级)和[完整实测](benchmarks/M4_RING.md)。
+
 服务端可加 [`--fast-rollover`](API.md#提前重建换窗缓存)，在空闲时为下一窗口预建保留音频的 KV，并在换窗后重新验证未确认的文字。详见[逐次换窗与注意力对齐对照](benchmarks/ROLLOVER.md)。
 
 在此基础上，v0.5.0 新增 [`--latency-guard` 调度与分段计时](API.md#换窗调度与分段计时)。M4 四路并发实测中，`strict` 和 `adaptive` 各运行 10 分钟，换窗后首轮 P99 分别为 122.86 和 128.92 ms，每组 85 次均在 200 ms 内返回，终稿 CER 与基线同为 10.214%。两组的首轮 P95 都比历史基线高。详见[长尾延迟报告与复现方法](benchmarks/TAIL_LATENCY.md)。
