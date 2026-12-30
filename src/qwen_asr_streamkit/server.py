@@ -26,6 +26,7 @@ from fastapi import (
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from . import __version__
 from .backends import load_backend, resolve_backend
 from .batching import BusyError, DynamicBatcher
 from .stream import SAMPLE_RATE, StreamConfig
@@ -238,6 +239,7 @@ def create_app(
 
     app = FastAPI(
         title="Qwen ASR StreamKit",
+        version=__version__,
         lifespan=lifespan,
         description=(
             "Upload mono 16 kHz PCM16 WAV or use WebSocket /v1/audio/stream. "

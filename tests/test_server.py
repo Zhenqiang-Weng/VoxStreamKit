@@ -1,6 +1,8 @@
 import io
+import tomllib
 import wave
 from dataclasses import replace
+from pathlib import Path
 from threading import Event
 
 import numpy as np
@@ -33,11 +35,18 @@ def wav(samples=3200, rate=16000):
     return buf.getvalue()
 
 
+def test_openapi_matches_package_version(echo):
+    project = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    with client(echo) as api:
+        assert api.get("/docs").status_code == 200
+        schema = api.get("/openapi.json").json()
+        assert HTTP in schema["paths"]
+        assert schema["info"]["version"] == tomllib.loads(project.read_text())["project"]["version"]
+
+
 def test_wav_and_segment_finalization(echo):
     config = StreamConfig(chunk_ms=200, segment_ms=400)
     with client(echo, config=config) as api:
-        assert api.get("/docs").status_code == 200
-        assert HTTP in api.get("/openapi.json").json()["paths"]
         result = api.post(HTTP, files={"file": ("sample.wav", wav(7200))})
         assert result.status_code == 200
         body = result.json()
