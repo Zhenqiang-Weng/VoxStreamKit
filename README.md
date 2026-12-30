@@ -85,6 +85,8 @@ M4 使用 MLX INT8 时还可加 `--m4-fusion` 开启[解码器算子融合](benc
 
 使用 `--m4-compact` 时，短续写与预填充共享一套交错权重，可省去 446.25 MiB 的副本。`--sentence-guard` 和 `--zh-numbers` 分别控制句首确认和中文数字显示。参见[使用方法](API.md#m4-单份权重与中文识别)和[四路 CER 对照](benchmarks/M4_COMPACT.md)。
 
+服务端可加 [`--fast-rollover`](API.md#提前重建换窗缓存)，在空闲时为下一窗口预建保留音频的 KV，并在换窗后重新验证未确认的文字。M4 四路各按原速送音 10 分钟，默认字数对齐下换窗后首轮 P95 从 289.24 ms 降到 92.01 ms，终稿 CER 均为 10.214%。仍有 3 次首轮耗时超过 200 ms。详见[逐次换窗与注意力对齐对照](benchmarks/ROLLOVER.md)。
+
 经常重启服务时，可用 [`pack-mlx` 一次性导出 INT8 权重](GUIDE.md#mlx-int8-预处理)。本机 M4 使用内置盘副本时，5 次新进程加载和预热的中位数为 1.31 秒。[启动实测与内存](benchmarks/MLX_LOAD.md)
 
 ## Python 接入
