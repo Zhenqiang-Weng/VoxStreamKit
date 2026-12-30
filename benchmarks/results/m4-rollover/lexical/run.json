@@ -1,0 +1,93 @@
+{
+  "seed": 20261229,
+  "seconds": 600,
+  "interval_s": 0.25,
+  "before": {
+    "status": "ok",
+    "backend": "mlx/metal/int8+m4-fused+tiles+compact",
+    "max_upload_bytes": 33554432,
+    "mlx_prepacked": true,
+    "m4_tiled_batches": 1,
+    "m4_vector_batches": 2,
+    "language": "zh",
+    "encoding": "pcm_s16le",
+    "sample_rate": 16000,
+    "channels": 1,
+    "chunk_ms": 200,
+    "commit_ms": 1000,
+    "rollback_tokens": 4,
+    "draft_tokens": 8,
+    "preview_cache": true,
+    "fast_rollover": true,
+    "fusion_rounds": 0,
+    "sentence_guard": false,
+    "zh_numbers": false,
+    "text_alignment": "lexical",
+    "active_sessions": 0,
+    "max_sessions": 8,
+    "max_batch_size": 4,
+    "batch_wait_ms": 1.0,
+    "forward_batches": {},
+    "encoder_batches": {},
+    "mixed_prefill_decode_batches": 0,
+    "priority_steps": 0,
+    "prepared_audio_tokens": 0,
+    "preparation_failures": 0
+  },
+  "idle": {
+    "rss_mib": 573.03,
+    "footprint_mib": 1428.8
+  },
+  "fixed_clock": true,
+  "drained_ms": 600149.468,
+  "at_drain": {
+    "rss_mib": 174.3,
+    "footprint_mib": 1444.42
+  },
+  "after": {
+    "status": "ok",
+    "backend": "mlx/metal/int8+m4-fused+tiles+compact",
+    "max_upload_bytes": 33554432,
+    "mlx_prepacked": true,
+    "m4_tiled_batches": 11164,
+    "m4_vector_batches": 7509,
+    "language": "zh",
+    "encoding": "pcm_s16le",
+    "sample_rate": 16000,
+    "channels": 1,
+    "chunk_ms": 200,
+    "commit_ms": 1000,
+    "rollback_tokens": 4,
+    "draft_tokens": 8,
+    "preview_cache": true,
+    "fast_rollover": true,
+    "fusion_rounds": 0,
+    "sentence_guard": false,
+    "zh_numbers": false,
+    "text_alignment": "lexical",
+    "active_sessions": 0,
+    "max_sessions": 8,
+    "max_batch_size": 4,
+    "batch_wait_ms": 1.0,
+    "forward_batches": {
+      "1": 12959,
+      "2": 4426,
+      "3": 1017,
+      "4": 100
+    },
+    "encoder_batches": {
+      "1": 10117,
+      "2": 840,
+      "3": 37,
+      "4": 1
+    },
+    "mixed_prefill_decode_batches": 3637,
+    "priority_steps": 146,
+    "prepared_audio_tokens": 8736,
+    "preparation_failures": 0
+  },
+  "idle_after_5s": {
+    "rss_mib": 174.3,
+    "footprint_mib": 1399.35
+  }
+}

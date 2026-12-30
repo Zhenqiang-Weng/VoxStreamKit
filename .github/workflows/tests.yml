@@ -23,5 +23,8 @@ jobs:
       - run: .venv/bin/ruff check src tests benchmarks examples
       - run: .venv/bin/ruff format --check src tests benchmarks examples
       - run: .venv/bin/pytest -q
+      - name: Test browser audio and streaming logic
+        if: matrix.python == '3.12'
+        run: node --test tests/web.test.mjs
       - run: .venv/bin/qwen-asr-streamkit --help
       - run: .venv/bin/qwen-asr-streamkit serve --help

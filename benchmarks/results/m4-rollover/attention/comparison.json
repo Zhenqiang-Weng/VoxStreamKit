@@ -1,0 +1,103 @@
+{
+  "alignment": "attention",
+  "rounds": {
+    "matched": 11841,
+    "baseline_only": 0,
+    "baseline_p95_ms": 171.81,
+    "fast_only": 2,
+    "fast_p95_ms": 125.79,
+    "median_delta_ms": -5.92
+  },
+  "reference_chars": 6716,
+  "baseline_errors": 682,
+  "fast_errors": 686,
+  "sessions_with_changed_error_count": [
+    {
+      "lane": 2,
+      "ordinal": 0,
+      "delta": 4
+    }
+  ],
+  "preparation_failures": 0,
+  "prepared_audio_histogram": {
+    "104": 76,
+    "52": 9
+  },
+  "changed_cuts": 0,
+  "faster": 85,
+  "median_delta_ms": -116.73,
+  "baseline": {
+    "updates": 85,
+    "p50_ms": 177.67,
+    "p95_ms": 293.11,
+    "p99_ms": 362.18,
+    "max_ms": 399.4,
+    "late": 25,
+    "late_pct": 29.412
+  },
+  "fast": {
+    "updates": 85,
+    "p50_ms": 55.98,
+    "p95_ms": 95.12,
+    "p99_ms": 123.96,
+    "max_ms": 168.52,
+    "late": 0,
+    "late_pct": 0.0
+  },
+  "halves": [
+    {
+      "prepared_audio_histogram": {
+        "104": 37,
+        "52": 5
+      },
+      "changed_cuts": 0,
+      "faster": 42,
+      "median_delta_ms": -140.96,
+      "baseline": {
+        "updates": 42,
+        "p50_ms": 198.48,
+        "p95_ms": 333.8,
+        "p99_ms": 381.23,
+        "max_ms": 399.4,
+        "late": 20,
+        "late_pct": 47.619
+      },
+      "fast": {
+        "updates": 42,
+        "p50_ms": 55.52,
+        "p95_ms": 87.05,
+        "p99_ms": 137.87,
+        "max_ms": 168.52,
+        "late": 0,
+        "late_pct": 0.0
+      }
+    },
+    {
+      "prepared_audio_histogram": {
+        "104": 39,
+        "52": 4
+      },
+      "changed_cuts": 0,
+      "faster": 43,
+      "median_delta_ms": -105.27,
+      "baseline": {
+        "updates": 43,
+        "p50_ms": 169.3,
+        "p95_ms": 223.69,
+        "p99_ms": 262.08,
+        "max_ms": 269.87,
+        "late": 5,
+        "late_pct": 11.628
+      },
+      "fast": {
+        "updates": 43,
+        "p50_ms": 56.61,
+        "p95_ms": 96.28,
+        "p99_ms": 110.77,
+        "max_ms": 115.47,
+        "late": 0,
+        "late_pct": 0.0
+      }
+    }
+  ]
+}

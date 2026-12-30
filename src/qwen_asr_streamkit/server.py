@@ -8,7 +8,9 @@ import os
 import struct
 import wave
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
+from importlib.metadata import distribution
+from pathlib import Path
 from time import perf_counter
 from typing import Annotated
 
@@ -23,7 +25,8 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import __version__
@@ -42,6 +45,20 @@ DEFAULT_CONFIG = StreamConfig(
     rollback_tokens=4,
 )
 MAX_FRAME = SAMPLE_RATE * 2
+WEB_DIR = Path(__file__).with_name("web")
+
+
+def _sample_path():
+    # The checkout and installed wheels share the same attributed FLEURS clip.
+    package = Path(__file__).resolve().parent
+    if package.parent.name == "src":
+        example = package.parents[1] / "examples" / "fleurs-cmn.wav"
+        if example.is_file():
+            return example
+    for entry in distribution("qwen-asr-streamkit").files or ():
+        if entry.as_posix().endswith("share/qwen-asr-streamkit/fleurs-cmn.wav"):
+            return entry.locate()
+    raise HTTPException(404, "Sample unavailable")
 
 
 class Transcription(BaseModel):
@@ -78,9 +95,11 @@ def _format(config):
         rollback_tokens=config.rollback_tokens,
         draft_tokens=config.draft_tokens,
         preview_cache=config.preview_cache,
+        fast_rollover=config.fast_rollover,
         fusion_rounds=config.fusion_rounds,
         sentence_guard=config.sentence_guard,
         zh_numbers=config.zh_numbers,
+        text_alignment=config.text_alignment,
     )
 
 
@@ -161,7 +180,7 @@ async def _updates(session, chunks):
         duration_ms = e.end_ms
         limit_hit = bool(e.stats and e.stats.limit_hit)
         capped |= limit_hit
-        yield dict(
+        message = dict(
             type="final" if e.final else "partial",
             segment=e.segment,
             end_ms=e.end_ms,
@@ -171,6 +190,9 @@ async def _updates(session, chunks):
             compute_ms=e.stats.compute_ms if e.stats else None,
             limit_hit=limit_hit,
         )
+        if e.handoff:
+            message["handoff"] = asdict(e.handoff)
+        yield message
     yield dict(type="done", duration_ms=duration_ms, segments=segments, limit_hit=capped)
 
 
@@ -304,6 +326,22 @@ def create_app(
                 return JSONResponse({"detail": "Upload too large"}, status_code=413)
         return await call_next(request)
 
+    @app.get("/demo", include_in_schema=False)
+    @app.get("/", include_in_schema=False)
+    async def demo():
+        return FileResponse(WEB_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+
+    @app.get("/demo/", include_in_schema=False)
+    @app.get("/demo/index.html", include_in_schema=False)
+    async def demo_alias():
+        return RedirectResponse("../")
+
+    @app.get("/demo/sample.wav", include_in_schema=False)
+    def sample():
+        return FileResponse(_sample_path(), media_type="audio/wav")
+
+    app.mount("/demo", StaticFiles(directory=WEB_DIR), name="web")
+
     @app.get("/health")
     async def health():
         engine = app.state.engine
@@ -312,6 +350,7 @@ def create_app(
         return dict(
             status="ok",
             backend=engine.name,
+            max_upload_bytes=limit,
             mlx_prepacked=bool(getattr(engine.model, "prepacked", False)),
             m4_tiled_batches=getattr(getattr(engine.model, "fusion", None), "tiled_batches", 0),
             m4_vector_batches=getattr(getattr(engine.model, "fusion", None), "vector_batches", 0),
@@ -461,12 +500,25 @@ def main(argv=None):
         action="store_true",
         help="MLX only, reuse KV on previews and replay full context on confirmation",
     )
+    p.add_argument(
+        "--fast-rollover",
+        action="store_true",
+        help="Prebuild overlap KV on idle MLX steps and verify drafts across windows",
+    )
+    p.add_argument(
+        "--text-alignment",
+        choices=["lexical", "attention"],
+        default="lexical",
+        help="Choose the stable text boundary at audio rollover",
+    )
     args = vars(p.parse_args(argv))
     host, port = args.pop("host"), args.pop("port")
     cfg = replace(
         DEFAULT_CONFIG,
         fusion_rounds=args.pop("fusion_rounds"),
         preview_cache=args.pop("preview_cache"),
+        fast_rollover=args.pop("fast_rollover"),
+        text_alignment=args.pop("text_alignment"),
         sentence_guard=args.pop("sentence_guard"),
         zh_numbers=args.pop("zh_numbers"),
     )

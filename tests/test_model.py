@@ -213,6 +213,38 @@ def test_real_top_k_and_final_refinement(backend, recording):
     assert stream.finish() == []
 
 
+def test_cached_alignment_matches_causal_replay_in_mixed_batch(backend, recording):
+    if not hasattr(backend, "new_alignment_probe"):
+        pytest.skip("This backend uses causal replay")
+    requests = []
+    for size, phrase in [(16000, "这是测试语音。"), (32000, "天气晴朗我们去散步。")]:
+        ids = backend.encode_text(phrase * 9)
+        requests.append(
+            LMRequest(
+                backend.new_cache(),
+                backend.prompt.before_audio,
+                backend.encode_audio(recording[:size]),
+                backend.prompt.after_audio + ids[:-2],
+                draft=ids[-2:],
+                probe=backend.new_alignment_probe(ids),
+            )
+        )
+    backend.forward_batch(requests)
+    for req in requests:
+        ids = req.text[len(backend.prompt.after_audio) :] + req.draft
+        n = len(req.audio)
+        backend.crop(req.cache, len(backend.prompt.before_audio) + n)
+        assert req.probe.read((ids[0] + 1,) + ids[1:], n) is None
+        assert req.probe.read(ids, n + 1) is None
+        # The token at the end is predicted by the preceding position.
+        end = ids[:-5]
+        cached = req.probe.read(end, n)
+        np.testing.assert_array_equal(cached, req.probe.read(end[:-1] + (end[-1] + 1,), n))
+        replay = backend.audio_attention(req.cache, end, n)
+        assert cached.shape == replay.shape
+        assert np.linalg.norm(cached - replay) / np.linalg.norm(replay) < 0.05
+
+
 def test_real_attention_probe_and_structured_handoff(backend, recording):
     decoder = Decoder(backend)
     decoder.step(recording[:32000], (), 20, seal=True)
@@ -239,6 +271,31 @@ def test_real_attention_probe_and_structured_handoff(backend, recording):
     assert (
         sum(e.stats.replayed_audio for e in events if e.stats) == 13 * handoffs[0].retained_windows
     )
+
+
+def test_real_text_alignment_uses_actual_projected_boundary(backend, recording):
+    stream = Stream(
+        backend,
+        StreamConfig(
+            segment_ms=8000,
+            overlap_ms=4000,
+            window_chunks=4,
+            rollback_tokens=2,
+            text_alignment="attention",
+            draft_tokens=4,
+        ),
+    )
+    events = stream.feed(np.resize(recording, 8 * 16000))
+    assert not events[-1].final
+    (end,) = stream.feed(np.zeros(320, dtype=np.int16))
+    boundary = end.handoff.alignment
+    assert boundary.audio_cut == 52 and end.handoff.retained_windows == 1
+    assert 0 <= boundary.cut <= len(end.token_ids)
+    assert abs(boundary.cut - boundary.lexical_cut) <= 3
+    assert stream._decoder.probe is None
+    (tail,) = stream.finish()
+    assert tail.stats.replayed_audio == tail.stats.evicted_audio == 52
+    assert tail.context_tokens == len(end.token_ids) - boundary.cut
 
 
 def test_mlx_cumulative_attention_windows(backend, recording):
@@ -459,6 +516,38 @@ def test_mlx_encoder_batch_preserves_independent_histories(backend, recording):
         for i, states in enumerate(probes):
             isolated = backend.encode_batch(requests(states, lengths, refresh, keep=i))
             np.testing.assert_array_equal(_numpy(isolated[i]), _numpy(batch[i]))
+
+
+@pytest.mark.parametrize("ready", [1, 2])
+def test_mlx_rollover_prefill_matches_full_causal_replay(backend, recording, ready):
+    if not hasattr(backend, "prefill_audio_kv"):
+        pytest.skip("MLX overlap prefill")
+    from dataclasses import replace
+
+    cfg = StreamConfig(
+        chunk_ms=200,
+        window_chunks=5,
+        segment_ms=3000,
+        overlap_ms=2000,
+        commit_ms=1000,
+        preview_cache=True,
+        draft_tokens=8,
+    )
+    fast = Stream(backend, replace(cfg, fast_rollover=True))
+    replay = Stream(backend, cfg)
+    pcm = np.tile(recording, 2)
+    for i in range(20):
+        block = pcm[i * 3200 : (i + 1) * 3200]
+        expected, actual = replay.feed(block), fast.feed(block)
+        if i == 9 or (i == 14 and ready == 2):
+            assert fast.prepare_overlap() == 13
+        if i == 15:
+            assert actual[0].handoff.prepared_audio == 13 * ready
+            assert actual[1].stats.replayed_audio == 13 * (2 - ready)
+            assert expected[1].stats.replayed_audio == 26
+            assert actual[1].token_ids == expected[1].token_ids
+        assert [e.stable_text for e in actual] == [e.stable_text for e in expected]
+    assert fast.finish()[0].token_ids == replay.finish()[0].token_ids
 
 
 def test_mlx_preview_confirmation_and_exact_final(backend, recording):

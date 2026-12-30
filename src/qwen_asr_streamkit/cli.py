@@ -101,6 +101,12 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--segment-ms", type=int, default=StreamConfig.segment_ms)
     p.add_argument("--eviction", choices=["fixed", "attention"], default="fixed")
     p.add_argument(
+        "--text-alignment",
+        choices=["lexical", "attention"],
+        default="lexical",
+        help="Choose the stable text boundary at audio rollover (requires overlap for attention)",
+    )
+    p.add_argument(
         "--attention-coverage",
         type=float,
         default=0.90,
@@ -154,6 +160,7 @@ def run(args: argparse.Namespace) -> None:
         segment_ms=args.segment_ms,
         overlap_ms=args.overlap_ms,
         eviction=args.eviction,
+        text_alignment=args.text_alignment,
         attention_coverage=args.attention_coverage,
         encoder_cache=args.encoder_cache,
         text_kv=args.text_kv,

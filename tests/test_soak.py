@@ -7,6 +7,8 @@ from benchmarks.score_soak import concurrency, quality, report, timing, turnover
 pytest.importorskip("websockets.asyncio.client")
 from benchmarks import m4_fusion
 from benchmarks.m4_fusion import overlap_times
+from benchmarks.score_alignment_soak import handoff_metrics, matched_rounds, schedule
+from benchmarks.score_rollover_soak import paired_previews, preview_summary
 from benchmarks.soak import RATE, plan, score
 
 
@@ -176,3 +178,74 @@ def test_rollover_splits_the_boundary_and_first_preview_from_the_next_second():
     stream["segments"] = 2
     with pytest.raises(ValueError, match="segment schedule"):
         turnover([stream], events, [])
+
+
+def test_measured_rollover_separates_internal_cost_and_client_arrival_per_session():
+    handoff = dict(
+        session=5,
+        lane=0,
+        ordinal=1,
+        end_ms=24000,
+        segment=0,
+        kept=2,
+        cut=9,
+        lexical_cut=10,
+        cached=True,
+        reason="attention",
+        compute_ms=3.5,
+    )
+    updates = [
+        dict(session=s, lane=0, end_ms=end, due_ms=end + 110, lag_ms=lag)
+        for s, end, lag in [(5, 24000, 171), (5, 24200, 231), (4, 24200, 1), (5, 25000, 140)]
+    ]
+    stats, samples = handoff_metrics([handoff], updates)
+    assert stats["count"] == stats["cached"] == stats["moved"] == 1
+    assert stats["shifts"] == {-1: 1}
+    assert stats["p95_ms"] == 3.5
+    assert stats["last_full_round"]["p95_ms"] == 171
+    assert stats["first_preview"]["p95_ms"] == 231
+    assert stats["next_confirmation"]["p95_ms"] == 140
+    assert samples[0]["due_ms"] == 24110
+    # A cancelled stream can deliver a partial tail and no full post-cut chunk.
+    stats, _ = handoff_metrics([handoff], updates[:1])
+    assert stats["first_preview"]["updates"] == 0
+    with pytest.raises(ValueError, match="Duplicate"):
+        handoff_metrics([handoff, handoff], updates)
+    with pytest.raises(ValueError, match="policy"):
+        handoff_metrics([dict(handoff, kept=1)], updates)
+
+
+def test_paired_previews_require_identical_capture_times_and_full_coverage():
+    a = dict(lane=0, ordinal=2, end_ms=24000, due_ms=25000, cut=3, preview_ms=278.123)
+    b = dict(a, preview_ms=82.789, prepared_audio=52)
+    (pair,) = paired_previews([a], [b])
+    assert pair["delta_ms"] == -195.334 and pair["cut_delta"] == 0
+    assert pair["due_ms"] == 25200 and pair["prepared_audio"] == 52
+    assert pair["handoff_end_ms"] == 24000 and pair["preview_end_ms"] == 24200
+    result = preview_summary([pair])
+    assert result["baseline"]["late"] == 1 and result["fast"]["late"] == 0
+    assert result["prepared_audio_histogram"] == {52: 1}
+    assert result["faster"] == 1 and result["changed_cuts"] == 0
+    for change in (dict(end_ms=40000), dict(due_ms=25001), dict(preview_ms=None)):
+        with pytest.raises(ValueError):
+            paired_previews([a], [dict(b, **change)])
+
+
+def test_schedule_pairs_lanes_and_ordinals_independent_of_connection_ids():
+    case = dict(session=0, lane=1, ordinal=2, scheduled_ms=120, mode="cancel", audio_ms=13000)
+    other = dict(case, session=1, lane=2, mode="finish", chars=48)
+    expected = schedule([case, other])
+    assert schedule([dict(other, session=0), dict(case, session=1)]) == expected
+    for change in (dict(scheduled_ms=121), dict(audio_ms=12000), dict(mode="disconnect")):
+        assert schedule([dict(case, **change), other]) != expected
+
+
+def test_matched_rounds_ignore_unreturned_exits_and_check_input_clocks():
+    left = {(1, 0, 200): dict(due_ms=205, lag_ms=90), (1, 0, 400): dict(due_ms=405, lag_ms=220)}
+    right = {(1, 0, 200): dict(due_ms=205, lag_ms=110)}
+    paired = matched_rounds(left, right)
+    assert paired["matched"] == paired["lexical_only"] == 1
+    assert paired["lexical_p95_ms"] == 90 and paired["median_delta_ms"] == 20
+    right[1, 0, 200]["due_ms"] += 2
+    with pytest.raises(ValueError, match="clocks"):
+        matched_rounds(left, right)

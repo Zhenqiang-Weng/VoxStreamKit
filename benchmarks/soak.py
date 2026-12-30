@@ -80,7 +80,7 @@ def elapsed(t0):
     return round(1000 * (perf_counter() - t0), 3)
 
 
-async def session(url, t0, data, case, meta, updates, transcripts):
+async def session(url, t0, data, case, meta, updates, transcripts, handoffs, scheduled=None):
     raw = b"".join(data[i][1].tobytes() for i in case.ids)
     meta["open_ms"] = elapsed(t0)
     async with connect(url, open_timeout=5, close_timeout=3, compression=None) as ws:
@@ -88,9 +88,16 @@ async def session(url, t0, data, case, meta, updates, transcripts):
         if ready.get("type") != "ready" or (ready["chunk_ms"], ready["commit_ms"]) != (200, 1000):
             raise RuntimeError(f"Bad session settings: {ready}")
         epoch = perf_counter()
-        meta["start_ms"] = round((epoch - t0) * 1000, 3)
+        if scheduled is not None:
+            meta["ready_ms"] = elapsed(t0)
+            meta["scheduled_ms"] = round(scheduled * 1000, 3)
+            epoch = t0 + scheduled
+            await asyncio.sleep(max(0, epoch - perf_counter()))
+        meta["start_ms"] = elapsed(t0) if scheduled is not None else round((epoch - t0) * 1000, 3)
         if case.mode != "finish":
-            length = case.seconds or (t0 + case.until - epoch)
+            length = case.seconds or (
+                case.until - scheduled if scheduled is not None else t0 + case.until - epoch
+            )
             if not 0 < length <= len(raw) / (2 * RATE):
                 raise ValueError("Missed scheduled exit or insufficient PCM")
             raw = raw[: 2 * int(length * RATE)]
@@ -168,6 +175,25 @@ async def session(url, t0, data, case, meta, updates, transcripts):
                             )
                         )
                 if kind == "final":
+                    if h := event.get("handoff"):
+                        a = h.get("alignment") or {}
+                        handoffs.append(
+                            dict(
+                                session=meta["session"],
+                                lane=meta["lane"],
+                                ordinal=meta["ordinal"],
+                                end_ms=int(end),
+                                segment=event["segment"],
+                                compute_ms=h["compute_ms"],
+                                kept=h["retained_windows"],
+                                prepared_audio=h.get("prepared_audio", 0),
+                                cut=h["dropped_text_tokens"],
+                                reason=a.get("reason", "lexical"),
+                                cached=a.get("cached", False),
+                                audio_cut=a.get("audio_cut"),
+                                lexical_cut=a.get("lexical_cut"),
+                            )
+                        )
                     pieces.append(event["text"])
                     stable = ""
             if terminal != {"finish": "done", "cancel": "cancelled", "disconnect": ""}[case.mode]:
@@ -217,7 +243,7 @@ def save(path, obj):
     path.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
 
 
-async def run(args):
+async def run(args, *, fixed_clock=False):
     data = corpus()
     lanes = plan(data, args.seed)
     out = args.out
@@ -229,8 +255,11 @@ async def run(args):
         raise ValueError("Run on an idle service at 200/1000 ms")
     url = args.url.replace("http", "ws", 1) + "/v1/audio/stream"
     samples, updates, sessions, transcripts = [], [], [], {}
+    handoffs = []
     memory = process_memory(args.pid)
     info = dict(seed=args.seed, seconds=SECONDS, interval_s=SAMPLE_S, before=before, idle=memory)
+    if fixed_clock:
+        info["fixed_clock"] = True
     save(out / "run.json", info)
     save(
         out / "plan.json",
@@ -256,7 +285,9 @@ async def run(args):
     t0 = perf_counter() + 0.25
 
     async def lane_loop(lane, delay, groups, bridge, tail):
-        await asyncio.sleep(max(0, t0 + delay - perf_counter()))
+        scheduled = delay if fixed_clock else None
+        if not fixed_clock:
+            await asyncio.sleep(max(0, t0 + delay - perf_counter()))
         cases = [*groups, bridge, *groups, tail]
         for ordinal, case in enumerate(cases):
             if perf_counter() >= t0 + SECONDS:
@@ -273,11 +304,14 @@ async def run(args):
             )
             sessions.append(meta)
             try:
-                await session(url, t0, data, case, meta, updates, transcripts)
+                await session(url, t0, data, case, meta, updates, transcripts, handoffs, scheduled)
             except Exception as exc:
                 meta["failure"] = type(exc).__name__
                 meta["closed_ms"] = elapsed(t0)
                 print("Failed session", meta["session"], repr(exc), flush=True)
+            if fixed_clock:
+                # Keep the PCM clocks identical between runs, even after slower finalization.
+                scheduled += meta["audio_ms"] / 1000 + (0.30 if case.mode == "finish" else 0.08)
 
     async def monitor():
         for i in range(int(SECONDS / SAMPLE_S) + 1):
@@ -293,6 +327,9 @@ async def run(args):
                 if i % 240 == 0:
                     write_rows(out / "memory.csv", samples)
                     write_rows(out / "sessions.csv", closed)
+                    write_rows(out / "handoffs.csv", handoffs)
+                    if fixed_clock:
+                        write_rows(out / "updates.csv", updates)
                 print(
                     f"{i * SAMPLE_S:.0f}s closed={len(closed)} updates={len(updates)}",
                     "p95_30s",
@@ -318,6 +355,7 @@ async def run(args):
         score(sessions, transcripts)
         write_rows(out / "sessions.csv", sessions)
         write_rows(out / "updates.csv", updates)
+        write_rows(out / "handoffs.csv", handoffs)
         write_rows(out / "memory.csv", samples)
         save(out / "run.json", info)
     if (
@@ -327,6 +365,11 @@ async def run(args):
     ):
         raise RuntimeError("Run incomplete, inspect sessions.csv")
     print("Complete", info["idle_after_5s"], flush=True)
+    return {
+        (s["lane"], s["ordinal"]): transcripts[s["session"]]
+        for s in sessions
+        if s["mode"] == "finish"
+    }
 
 
 if __name__ == "__main__":

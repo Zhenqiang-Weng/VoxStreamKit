@@ -15,6 +15,52 @@ from .mlx_audio import AudioTower
 from .qwen import QwenBase
 
 
+def _probe_layers(depth):
+    return {depth // 2, 2 * depth // 3}
+
+
+def _audio_weights(q, keys, scale, head, offset, end):
+    """Normalize over the full causal prompt before extracting just its audio columns."""
+    allowed = mx.arange(end)[None, :] <= mx.arange(end - q.shape[2], end)[:, None]
+    keys = mx.repeat(keys[:, :, :end], q.shape[1] // keys.shape[1], axis=1)
+    scores = (q @ keys.swapaxes(-1, -2)).astype(mx.float32) * scale
+    prob = mx.softmax(mx.where(allowed, scores, -mx.inf), axis=-1)
+    return prob[0, :, :, head:offset]
+
+
+class _AlignmentProbe:
+    """Borrow one stream's rotated prefill rows until its next packet or finish."""
+
+    def __init__(self, prompt, depth, tokens):
+        self.prompt = prompt
+        self.layers = _probe_layers(depth)
+        self.tokens = tokens
+        self.parts = []
+
+    def save(self, query, keys, scale):
+        count = min(64, len(self.tokens) + 1)
+        self.parts.append((mx.contiguous(query[:, :, -count:]), keys, scale))
+
+    def read(self, ids, audio_tokens):
+        # Query j predicts token j given ONLY ids[:j]. Draft verification may
+        # have rejected a later ID, so never use a row beyond the first mismatch.
+        if len(self.parts) != len(self.layers) or self.tokens[: len(ids) - 1] != ids[:-1]:
+            return None
+        head = len(self.prompt.before_audio)
+        offset = head + audio_tokens
+        end = offset + len(self.prompt.after_audio) + len(ids) - 1
+        skip = len(self.tokens) + 1 - len(ids)
+        count = min(len(ids), 32)
+        parts = []
+        for query, keys, scale in self.parts:
+            stop = query.shape[2] - skip
+            if stop < count or keys.shape[2] != end + skip:
+                return None
+            q = query[:, :, stop - count : stop]
+            parts.append(_audio_weights(q, keys, scale, head, offset, end))
+        return np.array(mx.concatenate(parts, axis=0))
+
+
 def _top_rows(scores, k):
     values = scores.astype(mx.float32)
     ids = mx.argpartition(-values, k - 1, axis=-1)[:, :k]
@@ -139,6 +185,9 @@ class MLXBackend(QwenBase):
     def new_cache(self) -> list[KVCache]:
         return [KVCache() for _ in self.lm.layers]
 
+    def new_alignment_probe(self, tokens):
+        return _AlignmentProbe(self.prompt, len(self.lm.layers), tokens)
+
     def encode_audio(self, pcm: np.ndarray) -> mx.array:
         return self.encoder(pcm)
 
@@ -193,7 +242,11 @@ class MLXBackend(QwenBase):
         )
         return mx.concatenate((first, last), axis=2)
 
-    def forward_batch(self, requests):
+    def prefill_audio_kv(self, cache, head, audio):
+        """Build only the next window's head and acoustic KV. No vocabulary projection."""
+        self.forward_batch([LMRequest(cache, head, audio, ())], kv_only=True)
+
+    def forward_batch(self, requests, *, kv_only=False):
         """Pack live rows for all linear layers, keeping attention and KV per stream.
 
         A 1-token continuation can join a long prefill without either padding
@@ -212,7 +265,7 @@ class MLXBackend(QwenBase):
         x = (parts[0] if single else mx.concatenate(parts))[None]
         total = x.shape[1]
         predictions = sum(r.predictions for r in requests)
-        trim_last = self.compact and self.fusion is not None and predictions < total
+        trim_last = not kv_only and self.compact and self.fusion is not None and predictions < total
 
         def suffix(hidden):
             if single:
@@ -266,11 +319,18 @@ class MLXBackend(QwenBase):
                     query = attn.rope(query, offset=cache.offset)
                     keys = attn.rope(keys, offset=cache.offset)
                 keys, values = cache.update_and_fetch(keys, values)
+                if kv_only and i == len(self.lm.layers) - 1:
+                    continue
+                if r.probe is not None and i in r.probe.layers:
+                    r.probe.save(query, keys, attn.scale)
                 contexts.append(
                     mx.fast.scaled_dot_product_attention(
                         query, keys, values, scale=attn.scale, mask=mask
                     )
                 )
+            if kv_only and i == len(self.lm.layers) - 1:
+                mx.eval([(c.keys, c.values) for r in requests for c in r.cache])
+                return
             out = contexts[0] if single else mx.concatenate(contexts, axis=2)
             out = out.transpose(0, 2, 1, 3)
             if last:
@@ -297,9 +357,7 @@ class MLXBackend(QwenBase):
         end = offset + len(tokens)
         x = self.lm.embed_tokens(mx.array(tokens, dtype=mx.int32))[None]
         mask = create_attention_mask(x, cache[0])
-        allowed = mx.arange(end)[None, :] <= mx.arange(end - count, end)[:, None]
-        layers = len(self.lm.layers)
-        sample = {layers // 2, 2 * layers // 3}
+        sample = _probe_layers(len(self.lm.layers))
         parts = []
         for i in range(max(sample) + 1):
             layer, c = self.lm.layers[i], cache[i]
@@ -311,10 +369,7 @@ class MLXBackend(QwenBase):
             q = attn.q_proj(layer.input_layernorm(prev[:, -count:]))
             q = attn.q_norm(q.reshape(1, count, attn.n_heads, -1)).transpose(0, 2, 1, 3)
             q = attn.rope(q, offset=end - count)
-            keys = mx.repeat(c.keys[:, :, :end], attn.n_heads // attn.n_kv_heads, axis=1)
-            scores = (q @ keys.swapaxes(-1, -2)).astype(mx.float32) * attn.scale
-            prob = mx.softmax(mx.where(allowed, scores, -mx.inf), axis=-1)
-            parts.append(prob[0, :, :, head:offset])
+            parts.append(_audio_weights(q, c.keys, attn.scale, head, offset, end))
         return np.array(mx.concatenate(parts, axis=0))
 
     def verify_draft(self, cache, head, audio, text, draft, *, top_k=0):

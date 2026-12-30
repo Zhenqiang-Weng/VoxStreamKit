@@ -70,9 +70,10 @@ class LMRequest:
     draft: Ids = ()
     top_k: int = 0
     preview: "TextKV | None" = None
+    probe: Any | None = None
 
     def run(self, model):
-        if self.preview is not None:
+        if self.preview is not None or self.probe is not None:
             return model.forward_batch([self])[0]
         args = self.cache, self.head, self.audio, self.text
         kwargs = {"top_k": self.top_k} if self.top_k else {}
@@ -129,6 +130,20 @@ class TextKV:
     def reusable(self, prefix: Ids, refresh: int) -> int:
         n = min(len(self.ids), max(0, len(prefix) - refresh))
         return n if prefix[:n] == self.ids[:n] else 0
+
+
+@dataclass(frozen=True)
+class _PreparedAudio:
+    """Independent prefix for the next prompt, with its source window identities."""
+
+    cache: Any
+    windows: tuple[list[Any], ...]
+    tokens: int
+
+    def matches(self, windows):
+        return len(self.windows) <= len(windows) and all(
+            old is new for old, new in zip(self.windows, windows, strict=False)
+        )
 
 
 class IncrementalBackend(Backend, Protocol):
@@ -203,6 +218,7 @@ class Decoder:
         self.past: TextKV | None = None
         self.preview_cache = preview_cache
         self.preview_prefix: TextKV | None = None
+        self.probe = None
         self.approximate = False
         self.profile = profile
         self.scorer = scorer
@@ -211,12 +227,36 @@ class Decoder:
         self.history: deque[list[Any]] = deque(maxlen=keep_windows)
         self.parts: list[Any] = []
         self.evicted = 0
+        self._prepared: _PreparedAudio | None = None
+        self._prepared_windows = 0
         if keep_windows and not hasattr(backend, "join_audio"):
             raise ValueError("This backend does not support retaining projected audio")
         if encoder_cache == "block" and not hasattr(backend, "encode_incremental"):
             raise ValueError("This backend does not support block attention")
         if text_kv == "shift" and not hasattr(backend, "shifted_prefill"):
             raise ValueError("This backend does not support shifted text KV")
+
+    def prepare_overlap(self, count: int) -> int:
+        """Append newly sealed windows to a fresh causal prefix on the model worker."""
+        if not 0 < count <= len(self.history):
+            raise ValueError("Invalid number of sealed windows")
+        windows = tuple(self.history)[-count:]
+        staged = self._prepared
+        if staged and not staged.matches(windows):
+            staged = None
+        done = len(staged.windows) if staged else 0
+        if done == count:
+            return 0
+        # A failed speculative append must never leave a partially written cache live.
+        self._prepared = None
+        cache = staged.cache if staged else self.backend.new_cache()
+        head = () if staged else self.backend.prompt.before_audio
+        parts = [x for w in windows[done:] for x in w]
+        audio = parts[0] if len(parts) == 1 else self.backend.join_audio(parts)
+        self.backend.prefill_audio_kv(cache, head, audio)
+        tokens = (staged.tokens if staged else 0) + len(audio)
+        self._prepared = _PreparedAudio(cache, windows, tokens)
+        return len(audio)
 
     def rollover(self, windows: int | None = None) -> None:
         """Retain projected overlap, never stale KV conditioned on discarded audio."""
@@ -234,12 +274,17 @@ class Decoder:
         if self.fusion:
             self.fusion.reset()
         self.evicted = self.cached_audio - keep
-        self.cached_audio = 0
-        self.has_head = False
+        staged, self._prepared = self._prepared, None
+        if staged and not staged.matches(self.history):
+            staged = None
+        self._prepared_windows = len(staged.windows) if staged else 0
+        self.cached_audio = staged.tokens if staged else 0
+        self.has_head = staged is not None
         self.past = None
         self.preview_prefix = None
+        self.probe = None
         self.approximate = False
-        self.cache = self.backend.new_cache()
+        self.cache = staged.cache if staged else self.backend.new_cache()
 
     def step(
         self,
@@ -265,7 +310,18 @@ class Decoder:
             ),
         )
 
-    def steps(self, pcm, prefix, limit, *, seal, draft=(), review=None, commit_rollback=None):
+    def steps(
+        self,
+        pcm,
+        prefix,
+        limit,
+        *,
+        seal,
+        draft=(),
+        review=None,
+        commit_rollback=None,
+        capture_alignment=False,
+    ):
         """Append a new audio block, or replace the as-yet unsealed final block."""
         backend, prompt = self.backend, self.backend.prompt
         state = self.encoder
@@ -295,9 +351,12 @@ class Decoder:
         replayed = 0
         evicted = self.evicted
         if evicted:
-            retained = [x for window in self.history for x in window]
+            retained = [
+                x for window in tuple(self.history)[self._prepared_windows :] for x in window
+            ]
             replayed = sum(x.shape[0] for x in retained)
-            combined = backend.join_audio([*retained, audio])
+            combined = backend.join_audio([*retained, audio]) if retained else audio
+            self._prepared_windows = 0
             self.evicted = 0
         else:
             combined = audio
@@ -333,7 +392,11 @@ class Decoder:
             self.approximate = preview is not None or (self.preview_cache and bool(state.kv_hits))
             skipped = len(preview.ids) if preview else 0
             text = prompt.after_audio + prefix[skipped:]
-            request = LMRequest(self.cache, head, combined, text, draft, preview=preview, **kwargs)
+            if capture_alignment and preview is None and hasattr(backend, "new_alignment_probe"):
+                self.probe = backend.new_alignment_probe(prefix + draft)
+            request = LMRequest(
+                self.cache, head, combined, text, draft, preview=preview, probe=self.probe, **kwargs
+            )
             if draft:
                 predictions = yield request
                 if len(predictions) != len(draft) + 1:

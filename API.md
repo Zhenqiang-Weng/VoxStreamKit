@@ -33,6 +33,28 @@ curl -fsSN -F stream=true -F file=@examples/fleurs-cmn.wav http://127.0.0.1:8000
 curl -fsS -F file=@examples/fleurs-cmn.wav http://127.0.0.1:8000/v1/audio/transcriptions
 ~~~
 
+## 网页演示
+
+`serve` 同时提供 [网页工作台](http://127.0.0.1:8000/) 和 API。页面、音频处理脚本和[普通话样本](MEDIA.md#google-fleurs)随安装包提供，无需额外的前端服务。指定了 `--port` 时请把地址中的 8000 替换为实际端口。
+
+- **播放示例** 会按原速播放 10.38 秒的 FLEURS 录音，并将音频逐包送入 WebSocket。无需麦克风权限。
+- **开始录音** 会请求浏览器麦克风权限。请使用本机回环地址或 HTTPS。音频在浏览器中转为 16 kHz 单声道 PCM16，每 20 ms 发送一次。停止时会送出尾包并等待终稿，取消则只保留已确认文字。
+- **上传音频** 支持选择或拖放一个浏览器能解码的文件，例如 WAV、MP3 或 M4A。页面在本机解码、混合声道并重采样，再上传 WAV，通过 SSE 接收结果。原文件上限为 128 MiB，转换后的文件受服务端 `--max-upload-mib` 限制，默认 32 MiB。
+
+深色文字包括已定稿的段落和当前段的稳定前缀。紫色虚线标出的预览会随新结果更新。复制和下载只取已确认文字。开始新任务会清空上次结果，需留存时请先下载。
+
+### 延迟与每轮耗时
+
+| 页面指标 | 计时方法 |
+| --- | --- |
+| 实时输入的首字延迟 | 从连续两个 20 ms 帧超过能量阈值的首帧起点，到浏览器收到覆盖开口后音频的首个含文字或数字的结果。使用 `performance.now()`，排除设备授权和建连。 |
+| 文件的请求首字 | 从浏览器发起 POST 到首个含文字或数字的结果，包含上传与服务端处理，排除浏览器解码时间。 |
+| 首次确认 | 从对应起点到首条含确认文字的结果，见「逐轮明细」。 |
+| 本轮和平均耗时 | 服务端 `compute_ms` 和本次全部有效计算轮次的均值。没有重算的定稿事件不会重复计数。曲线展示最近 30 轮，CSV 包含全部计算轮次。 |
+| 收发耗时或返回间隔 | WebSocket 从该轮最后一包发出计到收到结果。SSE 取相邻计算结果的到达间隔，第一轮从 `ready` 开始。 |
+
+开口检测默认阈值为 −48 dBFS，可在「识别设置」调整。检测仅用于计时，噪声和轻声可能影响估计，未检测到开口时显示横线。预览首字可能被修订。文件按请求计时，静音时产生的预测也可能是首条结果。浏览器计时不包括绘制到屏幕的时间。
+
 ## Python 实时客户端
 
 服务端安装的 `api` 依赖已经包含 WebSocket 客户端。只运行客户端的机器可在项目根目录安装 `python -m pip install '.[client]'`，需要麦克风时改用 `'.[client,mic]'`。客户端无需下载模型，也无需安装 MLX 或 PyTorch。
@@ -83,6 +105,38 @@ asyncio.run(recognize(playback("examples/fleurs-cmn.wav")))
 每个 1 秒确认点都重新编码当前 4 秒窗口的有效音频，并重放完整的已确认文字。中间四个预览点只为新帧计算编码器注意力，已确认文字中最近 8 个 token 仍重新计算。更早文字的 KV 来自上一次完整确认，键的位置按本次音频长度旋转校正。近似预览不会覆盖这份缓存。若录音恰好在近似预览时结束，服务会按同一音频时间再返回一次完整解码的 `final`。
 
 该选项默认关闭，适用于 MLX 贪心解码。预览内容和修改次数会有变化。连接开启 `fusion_rounds` 后自动切回完整重放，实际配置见 `ready.preview_cache`。PyTorch 保留完整重放路径。
+
+### 提前重建换窗缓存
+
+M4 上的四路实时服务可在启动时开启 `--fast-rollover`，默认关闭。下面的配置与[十分钟实测](benchmarks/ROLLOVER.md)一致。
+
+~~~bash
+qwen-asr-streamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
+  --m4-compact --preview-cache --fast-rollover --batch-wait-ms 1 --max-batch-size 4
+~~~
+
+在默认的 24 秒上下文中，MLX 工作线程会在第 20 秒和第 24 秒各得到一块已定稿的 4 秒音频。队列空闲时，它从新提示头开始，按顺序为这两块音频独立建立 KV。每次只处理一条流，之后重新检查前台请求。若时间不足，下一轮只重放尚未预建的音频。原窗口中受更早音频影响的 KV 会被丢弃。
+
+换窗前未确认的文本仅用作候选，首轮会在新上下文里重新验证。模型拒绝某个候选时，服务丢弃该位置及后续候选的 KV 并继续解码。调度器允许换窗后的续写优先执行至多两个解码步骤，其他已就绪的续写可一起合批。预览和确认节奏保持 200 ms 和 1000 ms。
+
+`/health` 和 WebSocket 的 `ready` 返回 `fast_rollover`。换窗时，`final` 事件中的 `handoff.prepared_audio` 表示实际采用的预建音频 token 数，默认模型完整预建为 104。`/health` 中的 `prepared_audio_tokens` 累计所有预建工作，包括随后断开的流。`preparation_failures` 记录预建失败次数。失败后服务从保留的音频投影重新计算。
+
+仅固定长度音频重叠支持此选项，可以搭配下文任一种文本对齐方式。缺少音频 KV 预建接口的后端仍会在换窗时重放保留音频。
+
+### 换窗时对齐文本
+
+在服务启动命令中追加 `--text-alignment attention`，可在 24 秒上下文中按实际保留的 8 秒音频校正文本切点。默认 `lexical` 只用临时字数估计。`/health` 和流式连接的 `ready` 均报告 `text_alignment`。
+
+两种策略的 WebSocket 和 SSE 都在发生换窗的 `final` 事件中返回 `handoff`。普通结束事件不带这个字段。`handoff.compute_ms` 是服务内部交接耗时。它不包含随后第一轮预览的推理、排队和网络耗时。`handoff.alignment` 在字数法下为 `null`，注意力模式下提供以下信息。
+
+| 字段 | 含义 |
+| --- | --- |
+| `audio_cut` | 从旧上下文起点丢掉的投影音频 token 数，不含提示词 |
+| `lexical_cut`、`cut` | 字数法估计和实际丢掉的文本 token 数，都从旧段隐藏前缀起点计算 |
+| `reason` | `attention` 表示采用注意力结果，其余值说明回退原因 |
+| `cached` | 本次是否复用了满窗预填充的注意力查询和键，和是否采纳切点是两个独立判断 |
+
+这些数字只描述模型内部上下文。客户端仍按段拼接 `final.text`，无需再次裁字。详细结果见[换窗对齐测试](benchmarks/ALIGNMENT.md)。
 
 ### M4 算子融合
 
@@ -258,6 +312,8 @@ Apple M4，16 GB 统一内存，MLX Metal，音频编码器 FP16，语言模型 
 ~~~bash
 uv sync --locked --extra api --extra dev --extra mlx --extra torch
 .venv/bin/python -m pytest -q
+# 网页计时、事件处理和音频转换测试，使用 Node.js 20 或更高版本
+node --test tests/web.test.mjs
 QWEN_ASR_STREAMKIT_TEST_DEVICES=mlx,mps,cpu \
 QWEN_ASR_STREAMKIT_TEST_WAV=examples/fleurs-cmn.wav \
   .venv/bin/python -m pytest tests/test_model.py -q -k real_continuous_batch

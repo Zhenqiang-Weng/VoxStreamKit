@@ -1,10 +1,10 @@
 # Qwen ASR StreamKit
 
-我们基于通义千问 **Qwen3-ASR-0.6B** 的 Transformers 原生权重 [`Qwen/Qwen3-ASR-0.6B-hf`](https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf)，在 MLX 和 PyTorch 上实现了本地流式语音识别，无需重新训练或微调。
+**专为 Apple M4 设计的本地流式语音识别。** StreamKit 基于通义千问 **Qwen3-ASR-0.6B** 的 Transformers 原生权重 [`Qwen/Qwen3-ASR-0.6B-hf`](https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf)，无需重新训练或微调。
 
-StreamKit 缓存已处理的音频，在滑动窗口内插入新音频并修订句尾。M4 演示每 **200 ms** 更新一次预览，每 **1 秒** 检查哪些文字可以确认。
+在 M4 上，StreamKit 通过 MLX 运行，可启用专用 Metal 算子和 INT8 分块权重。演示每 **200 ms** 更新一次预览，每 **1 秒** 检查哪些文字可以确认。其他平台可切换到 PyTorch 后端。
 
-An independent streaming inference engine for **Qwen3-ASR-0.6B** (`Qwen/Qwen3-ASR-0.6B-hf`). Run locally with MLX on Apple Silicon or PyTorch on CPU, MPS or CUDA. No fine-tuning required.
+Designed for Apple M4, StreamKit runs **Qwen3-ASR-0.6B** (`Qwen/Qwen3-ASR-0.6B-hf`) locally with MLX and optional M4-specific Metal kernels. It also supports PyTorch on CPU, MPS and CUDA. No fine-tuning required.
 
 [下载有声演示 · MP4 · 2 分 51 秒](https://github.com/Zhenqiang-Weng/qwen-asr-streamkit/releases/download/v0.1.0/qwen-asr-streamkit-m4-zh.mp4) · [使用指南](GUIDE.md) · [延迟和字错率](benchmarks/PREVIEW200.md) · [缓存实验](benchmarks/README.md)
 
@@ -47,6 +47,8 @@ uv sync --locked --python 3.12 --extra mlx --extra mic
 PyTorch 用户将 `--backend mlx --mlx-bits 8` 换成 `--backend torch --device auto`。Windows 下将 `.venv/bin/` 换成 `.venv\Scripts\`。麦克风输入需要 PortAudio。WAV 和标准输入使用 16 kHz、单声道、16 位 PCM。命令行文件模式尽快处理输入，[计时程序](benchmarks/realtime.py)按每 20 ms 一包原速回放。
 
 ## 多路实时 API
+
+用下方命令启动服务后，打开 [StreamKit 网页演示](http://127.0.0.1:8000/)。点「播放示例」可直接体验随附的普通话样本，也可以使用麦克风或拖入音频文件。深色文字已确认，紫色文字会继续修订。点击「逐轮明细」查看实际耗时并导出 CSV。[网页使用和计时口径](API.md#网页演示)
 
 麦克风或实时 PCM 用 WebSocket 边发送边接收字幕。已有 WAV 文件可用 HTTP 上传，设置 `stream=true` 后会逐轮返回 SSE 事件。模型常驻服务端，多个连接共享动态批处理，每路单独维护音频、已确认文字和 KV 缓存。
 
@@ -133,7 +135,7 @@ for event in stream.finish():
 [Qwen3-ASR 官方实现](https://github.com/QwenLM/Qwen3-ASR#streaming-inference)提供基于 vLLM 的流式推理。StreamKit 直接加载上述权重，在 MLX 和 PyTorch 上自行管理[音频分块、KV 缓存和文本确认](GUIDE.md#新音频怎样插进解码上下文)，不依赖 vLLM。
 
 - 复用已固化音频的语言模型 KV，当前编码窗口按需重算。新音频放在已确认文字之前，默认重放文字前缀。
-- 滑窗交接时只保留重叠音频投影和对应文字。近似文本 KV、按注意力选择重叠长度和热词重打分均可单独开启，可能改变识别结果。
+- 滑窗交接时保留重叠音频投影，用已确认文字重建上下文。默认按临时字数估计文本切点，可用 `--text-alignment attention` 结合音频注意力修正。详见[换窗对齐实测](benchmarks/ALIGNMENT.md)。近似文本 KV、按注意力选择重叠长度和热词重打分可单独开启，可能改变识别结果。
 - 当前范围为单声道转写。没有说话人分离、逐词时间戳或自动端点检测。已在 MLX、PyTorch MPS 和 CPU 上实测，CUDA 尚未实测。
 
 ## 开发与许可

@@ -1,6 +1,7 @@
 """Continuous LM batching. The event loop owns admission, one worker owns all model state."""
 
 import asyncio
+import logging
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
@@ -27,6 +28,8 @@ class _Job:
     result: list[Event] | None = None
     error: Exception | None = None
     arrived: float = field(default_factory=monotonic)
+    rollover: bool = False
+    prepare: bool = False
 
     def advance(self, value=None):
         self.request = None
@@ -104,6 +107,9 @@ class DynamicBatcher:
         self.wait_ms = wait_ms
         self.warmup = warmup
         self.queue: OrderedDict[Session, _Job] = OrderedDict()
+        self.preparations: OrderedDict[Session, None] = OrderedDict()
+        self.prepared_tokens = 0
+        self.preparation_failures = 0
         self.available = asyncio.Event()
         self.sessions: set[Session] = set()
         self.streams: dict[Session, Stream] = {}
@@ -168,6 +174,7 @@ class DynamicBatcher:
     def release(self, session: Session):
         self.sessions.discard(session)
         self.queue.pop(session, None)
+        self.preparations.pop(session, None)
         # Serialized with forward passes, including an in-flight cancelled request.
         if session.dispatched:
             self.pool.submit(self.streams.pop, session, None)
@@ -186,6 +193,8 @@ class DynamicBatcher:
             encoder_batches=dict(sorted(self.encoder_histogram.items())),
             mixed_prefill_decode_batches=self.mixed,
             priority_steps=self.priority_steps,
+            prepared_audio_tokens=self.prepared_tokens,
+            preparation_failures=self.preparation_failures,
         )
 
     def _step(self, jobs):
@@ -199,6 +208,7 @@ class DynamicBatcher:
                     if job.session not in self.streams:
                         self.streams[job.session] = Stream(self.model, job.session.config)
                     stream = self.streams[job.session]
+                    job.rollover = job.pcm is not None and stream.rollover_due
                     job.steps = (
                         stream.finish_steps() if job.pcm is None else stream.feed_steps(job.pcm)
                     )
@@ -214,6 +224,12 @@ class DynamicBatcher:
         mixed = len({j.request.audio is None for j in ready}) > 1
         if ready:
             self._forward(ready, getattr(self.model, "forward_batch", None))
+        for job in jobs:
+            if job.session.config.fast_rollover and job.result and not job.session.closed:
+                event = job.result[-1]
+                cfg = job.session.config
+                if not event.final and event.end_ms % (cfg.chunk_ms * cfg.window_chunks) == 0:
+                    job.prepare = bool(self.streams[job.session].sealed_overlap)
         return len(ready), mixed, len(encoding)
 
     def _forward(self, ready, batched):
@@ -234,9 +250,27 @@ class DynamicBatcher:
                 if not job.session.closed:
                     job.advance(value)
 
+    def _prepare(self, session):
+        stream = self.streams.get(session)
+        return stream.prepare_overlap() if stream and not session.closed else 0
+
     async def _schedule(self):
+        loop = asyncio.get_running_loop()
         while True:
             if not self.queue:
+                if self.preparations:
+                    # Only one stream per idle slot. Check for arrivals between windows.
+                    session, _ = self.preparations.popitem(last=False)
+                    try:
+                        self.prepared_tokens += await loop.run_in_executor(
+                            self.pool, self._prepare, session
+                        )
+                    except Exception:
+                        self.preparation_failures += 1
+                        logging.getLogger(__name__).exception(
+                            "Overlap prefill failed, using replay"
+                        )
+                    continue
                 self.available.clear()
                 await self.available.wait()
             await self._dispatch()
@@ -269,9 +303,20 @@ class DynamicBatcher:
             urgent = [
                 j
                 for j in self.queue.values()
-                if j.steps is not None and j.arrived <= threshold and not j.future.done()
+                if j.steps is not None
+                and (j.rollover or j.arrived <= threshold)
+                and not j.future.done()
             ][: self.max_batch_size]
             if urgent:
+                if self.config.fast_rollover and len(urgent) < self.max_batch_size:
+                    # Fill spare decode lanes without adding a fresh encoder/prefill pass.
+                    selected = {j.session for j in urgent}
+                    others = [
+                        j
+                        for j in self.queue.values()
+                        if j.steps is not None and j.session not in selected and not j.future.done()
+                    ]
+                    urgent.extend(others[: self.max_batch_size - len(urgent)])
                 self.priority_steps += 1
                 self.consecutive_priority += 1
                 for job in urgent:
@@ -309,6 +354,8 @@ class DynamicBatcher:
             if job.error is not None:
                 job.future.set_exception(job.error)
             elif job.result is not None:
+                if job.prepare:
+                    self.preparations[job.session] = None
                 job.future.set_result(job.result)
             else:
                 # New arrivals and older deferred streams are already ahead.

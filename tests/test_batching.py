@@ -174,14 +174,82 @@ def test_encoder_batch_isolated_from_continuations(echo):
     asyncio.run(run())
 
 
-def test_urgent_continuation_cannot_keep_skipping_new_streams(echo):
+@pytest.mark.parametrize("fail", [False, True])
+def test_overlap_prefill_stays_on_model_worker_and_recovers_from_failure(echo, fail):
+    cfg = StreamConfig(chunk_ms=200, segment_ms=600, overlap_ms=400, fast_rollover=True)
+    prepared = []
+
+    def prefill(cache, head, audio):
+        prepared.append((get_ident(), tuple(head), int(audio[0, 0])))
+        cache.extend((*head, *audio[:, 0]))
+        if fail and len(prepared) == 2:
+            raise RuntimeError("partially written cache")
+
+    echo.prefill_audio_kv = prefill
+
+    async def run():
+        async with DynamicBatcher(lambda: echo, cfg, wait_ms=0, warmup=False) as engine:
+            s = engine.open()
+            for block in "BCD":
+                await s.feed(pcm(block))
+            boundary, first = await s.feed(pcm("E"))
+            assert boundary.handoff.prepared_audio == (0 if fail else 2)
+            assert first.stats.replayed_audio == (2 if fail else 0)
+            assert first.text == "E"
+            assert prepared[:2] == [
+                (next(iter(echo.threads)), (1,), ord("C")),
+                (next(iter(echo.threads)), (), ord("D")),
+            ]
+            assert len(echo.threads) == 1
+            assert engine.metrics()["preparation_failures"] == int(fail)
+            s.close()
+            assert not engine.preparations
+
+    asyncio.run(run())
+
+
+def test_close_during_background_prefill_does_not_share_cache_with_new_stream(echo):
+    cfg = StreamConfig(chunk_ms=200, segment_ms=400, overlap_ms=200, fast_rollover=True)
+    entered, release = Event(), Event()
+
+    def prefill(cache, head, audio):
+        entered.set()
+        assert release.wait(5)
+        cache.extend((*head, *audio[:, 0]))
+
+    echo.prefill_audio_kv = prefill
+
+    async def run():
+        async with DynamicBatcher(
+            lambda: echo, cfg, max_sessions=1, wait_ms=0, warmup=False
+        ) as engine:
+            first = engine.open()
+            await first.feed(pcm("B"))
+            await first.feed(pcm("C"))
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                first.close()
+                new = engine.open()
+            finally:
+                release.set()
+            (event,) = await new.feed(pcm("D"))
+            assert event.text == "D" and event.stats.cached_audio == 0
+            assert first not in engine.streams
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("rollover", [False, True])
+def test_urgent_continuation_cannot_keep_skipping_new_streams(echo, rollover):
     from qwen_asr_streamkit.batching import _Job
 
     async def run():
         async with DynamicBatcher(lambda: echo, CONFIG, wait_ms=0, warmup=False) as engine:
             first, later = engine.open(), engine.open()
             loop = asyncio.get_running_loop()
-            active = _Job(first, pcm("A"), loop.create_future(), steps=iter(()), arrived=-1)
+            active = _Job(first, pcm("A"), loop.create_future(), steps=iter(()), rollover=rollover)
+            if not rollover:
+                active.arrived = -1
             new = _Job(later, pcm("B"), loop.create_future())
             engine.enqueue(new)
             for _ in range(2):

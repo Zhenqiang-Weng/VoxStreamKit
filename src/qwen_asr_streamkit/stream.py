@@ -10,7 +10,7 @@ import numpy as np
 from .beam import LocalReview
 from .decoding import Backend, Decoder, Ids, run_steps
 from .fusion import FusionDecision, FusionStats, PosteriorFusion
-from .handoff import Boundaries, Handoff, select_suffix
+from .handoff import Boundaries, Handoff, TextAlignment, align_text, select_suffix
 from .numbers_zh import format_numbers
 from .rescore import Revision, TailScorer
 
@@ -45,6 +45,8 @@ class StreamConfig:
     preview_cache: bool = False
     sentence_guard: bool = False
     zh_numbers: bool = False
+    text_alignment: str = "lexical"
+    fast_rollover: bool = False
 
     @property
     def review_enabled(self):
@@ -109,6 +111,12 @@ class StreamConfig:
             raise ValueError("commit_ms must be a positive multiple of chunk_ms")
         if self.eviction == "attention" and self.overlap_ms < 2 * window:
             raise ValueError("Attention eviction needs an overlap of at least two encoder windows")
+        if self.text_alignment not in ("lexical", "attention"):
+            raise ValueError("Use lexical or attention for text alignment")
+        if self.text_alignment == "attention" and not self.overlap_ms:
+            raise ValueError("Attention text alignment requires audio overlap")
+        if self.fast_rollover and (not self.overlap_ms or self.eviction != "fixed"):
+            raise ValueError("Fast rollover needs fixed audio overlap")
         if self.rollback_tokens < 0 or self.rollback_tokens >= self.max_new_tokens:
             raise ValueError("rollback_tokens must be in [0, max_new_tokens)")
         if self.segment_ms <= 0 or self.segment_ms % self.chunk_ms:
@@ -169,8 +177,10 @@ class Stream:
             hasattr(backend, method) for method in ("branch_next", "branch_score")
         ):
             raise ValueError("This backend does not support local beam search")
-        if config.eviction == "attention" and not hasattr(backend, "audio_attention"):
-            raise ValueError("This backend does not support attention eviction")
+        if "attention" in (config.eviction, config.text_alignment) and not hasattr(
+            backend, "audio_attention"
+        ):
+            raise ValueError("This backend does not support attention probes")
         self._words = tuple(dict.fromkeys(backend.encode_text(w.strip()) for w in config.hotwords))
         self._chunk = config.chunk_ms * SAMPLE_RATE // 1000
         self._commit = (config.commit_ms or config.chunk_ms) * SAMPLE_RATE // 1000
@@ -189,6 +199,25 @@ class Stream:
         self._decoder: Decoder | None = None
         self._last: Event | None = None
         self._previews: deque[Ids] = deque(maxlen=3)
+        self._rollover_draft: Ids = ()
+
+    @property
+    def rollover_due(self) -> bool:
+        return self.config.fast_rollover and self._active == self._capacity
+
+    @property
+    def sealed_overlap(self) -> int:
+        """Complete windows already available for the next fixed-size overlap."""
+        if self._closed or not self.config.fast_rollover:
+            return 0
+        return max(0, (self._active - (self._capacity - self._overlap)) // self._window.size)
+
+    def prepare_overlap(self) -> int:
+        """Optional worker idle work. The synchronous driver can always replay instead."""
+        count = self.sealed_overlap
+        if not count or self._decoder is None or not hasattr(self.backend, "prefill_audio_kv"):
+            return 0
+        return self._decoder.prepare_overlap(count)
 
     @property
     def last_fusion_decision(self) -> FusionDecision | None:
@@ -286,6 +315,38 @@ class Stream:
             )
         ]
 
+    def _align_context(
+        self, keep: int, audio_cut: int, weights: np.ndarray | None
+    ) -> TextAlignment:
+        last, decoder = self._last, self._decoder
+        lexical = self._boundaries.estimate(self._prefix, self.backend.decode, self._hidden, keep)
+        ids = last.token_ids
+        if len(ids) < 6 or last.stats.limit_hit:
+            return TextAlignment(audio_cut, lexical, lexical, "insufficient_evidence")
+
+        # Dynamic audio eviction has already consumed the retiring cache.
+        # Otherwise center up to 32 causal rows around the proposed split,
+        # staying inside the prefill if it has at least four right anchors.
+        cached = False
+        if weights is None:
+            end = min(lexical + 16, max(lexical + 4, last.stats.prefix_tokens + 1))
+            ids = ids[:end]
+            if decoder.probe is not None:
+                weights = decoder.probe.read(ids, decoder.cached_audio)
+                cached = weights is not None
+            if weights is None:
+                weights = self.backend.audio_attention(decoder.cache, ids, decoder.cached_audio)
+        result = align_text(
+            weights,
+            audio_cut=audio_cut,
+            query_end=len(ids),
+            lexical_cut=lexical,
+            stable=self._prefix,
+            hidden=self._hidden,
+            decode=self.backend.decode,
+        )
+        return replace(result, cached=True) if cached else result
+
     def _rollover(self) -> Event:
         # Only stable words are published. The mutable suffix is decoded again
         # from overlapping audio, including when the next packet is a short tail.
@@ -293,18 +354,32 @@ class Stream:
         keep, mass, reason = self._keep, (), "fixed"
         last = self._last
         decoder = self._decoder
-        if self.config.eviction == "attention":
-            reason = "insufficient_evidence"
-            if len(last.token_ids) >= 6 and not last.stats.limit_hit:
-                sizes = [sum(x.shape[0] for x in window) for window in decoder.history]
-                weights = self.backend.audio_attention(
-                    decoder.cache, last.token_ids, decoder.cached_audio
-                )
-                keep, mass, reason = select_suffix(weights, sizes, self.config.attention_coverage)
-        cut = self._boundaries.trim(self._prefix, self.backend.decode, self._hidden, keep)
+        weights = None
+        alignment = None
+        if "attention" in (self.config.eviction, self.config.text_alignment):
+            sizes = [sum(x.shape[0] for x in window) for window in decoder.history]
+            if self.config.eviction == "attention":
+                reason = "insufficient_evidence"
+                if len(last.token_ids) >= 6 and not last.stats.limit_hit:
+                    weights = self.backend.audio_attention(
+                        decoder.cache, last.token_ids, decoder.cached_audio
+                    )
+                    keep, mass, reason = select_suffix(
+                        weights, sizes, self.config.attention_coverage
+                    )
+            if self.config.text_alignment == "attention":
+                audio_cut = decoder.cached_audio - sum(sizes[-keep:])
+                alignment = self._align_context(keep, audio_cut, weights)
+        cut = self._boundaries.trim(
+            self._prefix, self.backend.decode, self._hidden, keep, alignment=alignment
+        )
         previous = replace(
             last, text=last.stable_text, token_ids=self._prefix, final=True, stats=None
         )
+        if self.config.fast_rollover and self.config.draft_tokens and not last.stats.limit_hit:
+            # Candidates only. Verify the old mutable tail under the entirely new prompt.
+            offset = len(self._prefix)
+            self._rollover_draft = last.token_ids[offset : offset + self.config.draft_tokens]
         self._prefix = self._prefix[cut:]
         self._previews.clear()
         self._hidden = len(self._prefix)
@@ -312,7 +387,10 @@ class Stream:
         self._active = keep * self._window.size
         self._segment += 1
         elapsed = round((perf_counter() - start) * 1000, 3)
-        return replace(previous, handoff=Handoff(keep, cut, mass, reason, elapsed))
+        return replace(
+            previous,
+            handoff=Handoff(keep, cut, mass, reason, elapsed, alignment, decoder.cached_audio),
+        )
 
     def _infer(self, *, final: bool):
         start = perf_counter()
@@ -342,7 +420,7 @@ class Stream:
                 if self.config.fusion_rounds
                 else None,
             )
-        draft: Ids = ()
+        draft, self._rollover_draft = self._rollover_draft, ()
         last = self._last
         if (
             self.config.draft_tokens
@@ -370,6 +448,12 @@ class Stream:
                 draft=draft,
                 review=review,
                 commit_rollback=(0 if final else self.config.rollback_tokens) if confirm else None,
+                capture_alignment=(
+                    not final
+                    and self._active == self._capacity
+                    and self.config.text_alignment == "attention"
+                    and self.config.eviction == "fixed"
+                ),
             )
         except Exception:
             # The backend may already have mutated its per-layer caches.

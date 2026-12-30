@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>StreamKit · 专为 Apple M4 设计的实时语音转写</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%236758ed' rx='9'/%3E%3Cpath d='M6 14v4m5-9v14m5-17v20m5-16v12m5-8v4' stroke='white' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./demo/style.css">
+  <script type="module" src="./demo/app.mjs"></script>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="8.5" y="2" width="7" height="13" rx="3.5"/><path d="M5 10.5v1a7 7 0 0 0 14 0v-1M12 18.5V22M9 22h6"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 3v13m-5-5 5 5 5-5M3 16v3a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-3"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M10 8.5v7l5.7-3.5z" fill="currentColor" stroke-width="1.1"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3" stroke="none" fill="currentColor"/></symbol>
+  <symbol id="i-activity" viewBox="0 0 24 24"><path d="M2 12h4l3.5-9 5 18L18 12h4"/></symbol>
+  <symbol id="i-text" viewBox="0 0 24 24"><path d="M4 5h16M4 10h11M4 15h16M4 20h10"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="12.5" height="13" rx="2.4"/><path d="M15.5 5V4a1.6 1.6 0 0 0-1.6-1.6H4.3A1.9 1.9 0 0 0 2.5 4.3V14c0 1 .8 1.8 1.8 1.8H5"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18m-12 0V3h6v3M5.5 6l1 14q0 1 1.5 1h8q1.5 0 1.5-1l1-14M10 10v7m4-7v7"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></symbol>
+  <symbol id="i-next" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M12 11v5m0-9v.3"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h5m5 0h6M4 17h8m5 0h3"/><circle cx="11.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></symbol>
+  <symbol id="i-chip" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3m6-3v3m-6 14v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 5q-4-3-10-1v15q6-2 10 1 4-3 10-1V4q-6-2-10 1v15"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 2 4 5v6q0 7 8 11 8-4 8-11V5zM8.7 12l2 2 4.5-4.5"/></symbol>
+  <symbol id="i-github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .9a11.4 11.4 0 0 0-3.6 22.2c.6.1.8-.25.8-.55V20.4c-3.2.7-3.9-1.36-3.9-1.36-.5-1.35-1.27-1.7-1.27-1.7-1-.73.08-.71.08-.71 1.14.08 1.75 1.18 1.75 1.18 1 1.76 2.68 1.25 3.35.95.1-.75.4-1.25.73-1.54-2.55-.3-5.2-1.3-5.2-5.67 0-1.25.44-2.28 1.17-3.08-.1-.29-.5-1.46.12-3.04 0 0 .96-.31 3.16 1.17a11 11 0 0 1 5.75 0c2.19-1.48 3.15-1.17 3.15-1.17.63 1.58.23 2.75.12 3.04.74.8 1.18 1.83 1.18 3.08 0 4.4-2.68 5.36-5.22 5.65.41.36.78 1.05.78 2.12v3.32c0 .3.2.66.8.54A11.4 11.4 0 0 0 12 .9Z"/></symbol>
+</svg>
+<header>
+  <div class="wrap nav">
+    <div class="brand"><svg aria-hidden="true" viewBox="0 0 36 36"><rect width="36" height="36" rx="10" fill="url(#logo)"/><path d="M7.6 16v4m5.2-9v14M18 6.5v23m5.2-17.7v12.4m5.2-9.5v6.6" fill="none" stroke="white" stroke-linecap="round" stroke-width="2.9"/><defs><linearGradient id="logo" x1="0" y1="0" x2=".9" y2="1"><stop stop-color="#9780ff"/><stop offset="1" stop-color="#5036ea"/></linearGradient></defs></svg>StreamKit</div>
+    <nav>
+      <span id="service" role="status">连接中</span>
+      <a href="./docs" target="_blank" rel="noopener" aria-label="API 文档"><svg><use href="#i-book"/></svg><span>API 文档</span><svg class="small"><use href="#i-arrow"/></svg></a>
+      <a href="https://github.com/Zhenqiang-Weng/qwen-asr-streamkit" aria-label="GitHub 项目" target="_blank" rel="noopener"><svg class="github"><use href="#i-github"/></svg></a>
+    </nav>
+  </div>
+</header>
+<main class="wrap">
+  <div class="heading">
+    <h1>实时语音转写</h1>
+    <span class="platform"><svg aria-hidden="true"><use href="#i-chip"/></svg>专为 Apple M4 设计</span>
+    <button id="settings" class="light"><svg><use href="#i-settings"/></svg>识别设置</button>
+  </div>
+
+  <section class="deck" aria-label="音频输入" id="deck">
+    <canvas id="wave" aria-hidden="true"></canvas>
+    <div class="controls">
+      <div class="source"><i></i><span id="state" role="status">等待输入</span><span id="source" dir="auto"></span></div>
+      <div id="clock" role="timer"><span id="time">00:00</span><span id="fraction">.0</span></div>
+      <div class="actions">
+        <button id="record" class="primary"><svg><use href="#i-mic"/></svg>开始录音</button>
+        <button id="upload"><svg><use href="#i-upload"/></svg>上传音频</button>
+        <button id="example" title="播放 Google FLEURS 普通话示例并实时转写"><svg><use href="#i-play"/></svg>播放示例</button>
+        <button id="stop" class="primary" hidden><svg><use href="#i-stop"/></svg><span id="stop-label">停止录音</span></button>
+        <button id="cancel" hidden><svg><use href="#i-close"/></svg>取消</button>
+        <input id="file" type="file" accept="audio/*,.wav,.aac,.m4a,.mp3,.flac,.ogg,.opus,.webm" hidden>
+      </div>
+    </div>
+    <div class="drop"><svg><use href="#i-upload"/></svg>松开以上传音频</div>
+    <div id="progress"></div>
+  </section>
+  <div id="error" role="alert" hidden></div>
+  <div class="workspace">
+    <section class="panel result">
+      <div class="section-head">
+        <svg class="accent"><use href="#i-text"/></svg><h2>转写结果</h2>
+        <div class="tools">
+          <button id="copy" title="复制已确认文字" aria-label="复制已确认文字" disabled><svg><use href="#i-copy"/></svg></button>
+          <button id="download" title="下载已确认文字" aria-label="下载已确认文字" disabled><svg><use href="#i-down"/></svg></button>
+          <button id="clear" title="清空结果和统计" aria-label="清空结果和统计" disabled><svg><use href="#i-trash"/></svg></button>
+        </div>
+      </div>
+      <div id="transcript" tabindex="0" aria-label="转写文字" hidden><span id="confirmed"></span><span id="preview"></span></div>
+      <div class="empty" id="empty">
+        <svg viewBox="0 0 134 92" aria-hidden="true">
+          <g fill="#e4e2fe"><circle cx="25" cy="38" r="2.7"/><circle cx="110" cy="62" r="2.9"/><circle cx="34" cy="78" r="1.8"/></g>
+          <path d="M103 12v12m-6-6h12M13 58v7m-3.5-3.5h7" stroke="#d1ccfc" stroke-width="2" stroke-linecap="round"/>
+          <rect x="43" y="14" rx="8" width="53" height="64" fill="#e9e7ff" stroke="#dad6ff" stroke-width="1.6" transform="rotate(10 70 46)"/>
+          <g transform="rotate(-6 61 48)">
+            <rect x="34" y="12" rx="8" width="54" height="66" stroke="#bbb4fb" stroke-width="1.7" fill="white"/>
+            <path d="M45 58h31M45 66h20" stroke="#d6d2ff" stroke-width="3.2" stroke-linecap="round"/>
+            <path d="M45 35v3m5.3-7v11m5.3-17v22m5.4-17v13m5.4-16v19m5.3-14v9m5.3-6v3" stroke="#9b8cfb" stroke-width="2.7" stroke-linecap="round"/>
+          </g>
+        </svg>
+        <p id="empty-label">开始录音或上传音频，转写内容将在这里显示</p>
+      </div>
+      <div class="result-bar">
+        <span class="key">已确认</span><span class="key draft">预览中</span>
+        <span id="count">0 字</span>
+      </div>
+    </section>
+    <section class="panel metrics">
+      <div class="section-head">
+        <svg class="accent"><use href="#i-activity"/></svg><h2>实时性能</h2>
+        <button class="link" id="details">逐轮明细<svg><use href="#i-next"/></svg></button>
+      </div>
+      <div class="stats">
+        <div><button class="help" id="explain" title="查看计时说明"><span id="origin">首字延迟</span><svg><use href="#i-info"/></svg></button><p><b id="first">—</b> ms</p></div>
+        <div><span>本轮耗时</span><p><b id="last">—</b> ms</p></div>
+        <div><span>平均耗时</span><p><b id="mean">—</b> ms</p></div>
+      </div>
+      <div class="plot-head"><span>每轮耗时 <small>(ms)</small></span><span id="roundCount">0 轮</span></div>
+      <div class="plot" id="plot">
+        <canvas id="chart" aria-label="最近 30 轮服务端计算耗时"></canvas>
+        <span id="chartHint">等待识别数据</span>
+        <output id="point" hidden></output>
+      </div>
+    </section>
+  </div>
+  <footer>
+    <span class="runtime">Qwen3-ASR-0.6B<span id="backend"></span></span>
+    <span id="cadence"></span>
+    <span class="privacy"><svg><use href="#i-shield"/></svg>服务端不保留录音</span>
+  </footer>
+</main>
+<dialog id="options">
+  <div class="section-head"><h2>识别设置</h2><button data-close aria-label="关闭"><svg><use href="#i-close"/></svg></button></div>
+  <label>麦克风<select id="device"><option value="">系统默认设备</option></select></label>
+  <label>开口检测阈值<select id="threshold">
+    <option value="-54">安静环境（−54 dBFS）</option>
+    <option value="-48" selected>常规环境（−48 dBFS）</option>
+    <option value="-36">嘈杂环境（−36 dBFS）</option>
+  </select></label>
+  <p>仅用于估算实时输入的开口时间，不裁剪音频。</p>
+  <label>候选融合<select id="fusion">
+    <option value="">跟随服务端</option><option value="0">关闭</option>
+    <option value="3">3 轮</option><option value="4">4 轮</option><option value="5">5 轮</option>
+  </select></label>
+  <p>融合最近几轮的识别候选。开启后会关闭该会话的预览缓存。</p>
+  <button class="primary" data-close>完成</button>
+</dialog>
+<dialog id="history">
+  <div class="section-head"><h2>逐轮明细</h2><button data-close aria-label="关闭"><svg><use href="#i-close"/></svg></button></div>
+  <div class="summary" id="summary"></div>
+  <div class="table-wrap">
+    <table><thead><tr><th>轮次</th><th>音频位置</th><th>阶段</th><th>计算耗时</th><th id="lagTitle">收发耗时</th></tr></thead><tbody id="rows"></tbody></table>
+    <p id="noRows">开始转写后，这里会记录每轮的耗时。</p>
+  </div>
+  <div class="pages">
+    <button id="csv" class="light"><svg><use href="#i-down"/></svg>导出 CSV</button>
+    <button id="prev" aria-label="上一页"><svg><use href="#i-next"/></svg></button><span id="page"></span>
+    <button id="next" aria-label="下一页"><svg><use href="#i-next"/></svg></button>
+  </div>
+</dialog>
+<dialog id="timing">
+  <div class="section-head"><h2>计时说明</h2><button data-close aria-label="关闭"><svg><use href="#i-close"/></svg></button></div>
+  <h3>首字延迟</h3>
+  <p>麦克风和示例按连续两帧超过阈值的 20 ms 音频估算开口，计到浏览器收到覆盖开口后音频的首条含文字结果。噪声可能影响开口判断。预览中的首字仍可修订。</p>
+  <p>上传文件从浏览器发起请求计到首条含文字结果，包含上传和服务端处理，不含浏览器解码。两种起点不同。</p>
+  <h3>每轮耗时</h3>
+  <p>取自服务端的 compute_ms，包含推理和批处理中的等待。图中显示最近 30 轮，平均值按所有计算轮次统计。直接定稿且没有重新计算的事件不计入。</p>
+  <h3>浏览器侧计时</h3>
+  <p>实时输入按该轮最后一包发出到收到结果计时。上传模式显示相邻结果的到达间隔，首轮从 ready 开始计时。</p>
+  <h3>示例音频</h3>
+  <p>普通话样本来自 <a href="https://huggingface.co/datasets/google/fleurs" target="_blank" rel="noopener">Google FLEURS</a>（Conneau 等），按 <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a> 授权使用，已转换为 16 位 PCM。</p>
+</dialog>
+<div id="toast" role="status" hidden></div>
+</body>
+</html>

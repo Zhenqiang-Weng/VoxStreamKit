@@ -1,0 +1,87 @@
+{
+  "seed": 20261229,
+  "seconds": 600,
+  "interval_s": 0.25,
+  "before": {
+    "status": "ok",
+    "backend": "mlx/metal/int8+m4-fused+tiles+compact",
+    "max_upload_bytes": 33554432,
+    "mlx_prepacked": true,
+    "m4_tiled_batches": 1,
+    "m4_vector_batches": 2,
+    "language": "zh",
+    "encoding": "pcm_s16le",
+    "sample_rate": 16000,
+    "channels": 1,
+    "chunk_ms": 200,
+    "commit_ms": 1000,
+    "rollback_tokens": 4,
+    "draft_tokens": 8,
+    "preview_cache": true,
+    "fusion_rounds": 0,
+    "sentence_guard": false,
+    "zh_numbers": false,
+    "text_alignment": "lexical",
+    "active_sessions": 0,
+    "max_sessions": 8,
+    "max_batch_size": 4,
+    "batch_wait_ms": 1.0,
+    "forward_batches": {},
+    "encoder_batches": {},
+    "mixed_prefill_decode_batches": 0,
+    "priority_steps": 0
+  },
+  "idle": {
+    "rss_mib": 386.47,
+    "footprint_mib": 1430.45
+  },
+  "fixed_clock": true,
+  "drained_ms": 600127.537,
+  "at_drain": {
+    "rss_mib": 82.89,
+    "footprint_mib": 1447.14
+  },
+  "after": {
+    "status": "ok",
+    "backend": "mlx/metal/int8+m4-fused+tiles+compact",
+    "max_upload_bytes": 33554432,
+    "mlx_prepacked": true,
+    "m4_tiled_batches": 10604,
+    "m4_vector_batches": 7040,
+    "language": "zh",
+    "encoding": "pcm_s16le",
+    "sample_rate": 16000,
+    "channels": 1,
+    "chunk_ms": 200,
+    "commit_ms": 1000,
+    "rollback_tokens": 4,
+    "draft_tokens": 8,
+    "preview_cache": true,
+    "fusion_rounds": 0,
+    "sentence_guard": false,
+    "zh_numbers": false,
+    "text_alignment": "lexical",
+    "active_sessions": 0,
+    "max_sessions": 8,
+    "max_batch_size": 4,
+    "batch_wait_ms": 1.0,
+    "forward_batches": {
+      "1": 11501,
+      "2": 4547,
+      "3": 1403,
+      "4": 190
+    },
+    "encoder_batches": {
+      "1": 9390,
+      "2": 1118,
+      "3": 94,
+      "4": 1
+    },
+    "mixed_prefill_decode_batches": 3947,
+    "priority_steps": 433
+  },
+  "idle_after_5s": {
+    "rss_mib": 82.91,
+    "footprint_mib": 1399.78
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "sessions": 62,
+  "changed": 1,
+  "edits": 4,
+  "moved_sessions": 21,
+  "moved_chars": 3265,
+  "moved_edits": 0,
+  "handoffs": 85,
+  "unmatched_handoffs": 0,
+  "rounds": {
+    "matched": 11839,
+    "lexical_only": 0,
+    "attention_only": 2,
+    "lexical_p95_ms": 166.39,
+    "attention_p95_ms": 171.83,
+    "median_delta_ms": -1.25
+  }
+}

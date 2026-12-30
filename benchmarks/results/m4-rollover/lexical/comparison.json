@@ -1,0 +1,97 @@
+{
+  "alignment": "lexical",
+  "rounds": {
+    "matched": 11839,
+    "baseline_only": 0,
+    "baseline_p95_ms": 166.39,
+    "fast_only": 3,
+    "fast_p95_ms": 132.84,
+    "median_delta_ms": -7.18
+  },
+  "reference_chars": 6716,
+  "baseline_errors": 686,
+  "fast_errors": 686,
+  "sessions_with_changed_error_count": [],
+  "preparation_failures": 0,
+  "prepared_audio_histogram": {
+    "104": 81,
+    "52": 4
+  },
+  "changed_cuts": 0,
+  "faster": 82,
+  "median_delta_ms": -115.82,
+  "baseline": {
+    "updates": 85,
+    "p50_ms": 171.11,
+    "p95_ms": 289.24,
+    "p99_ms": 380.87,
+    "max_ms": 388.09,
+    "late": 23,
+    "late_pct": 27.059
+  },
+  "fast": {
+    "updates": 85,
+    "p50_ms": 50.0,
+    "p95_ms": 92.01,
+    "p99_ms": 1410.84,
+    "max_ms": 1487.64,
+    "late": 3,
+    "late_pct": 3.529
+  },
+  "halves": [
+    {
+      "prepared_audio_histogram": {
+        "104": 40,
+        "52": 2
+      },
+      "changed_cuts": 0,
+      "faster": 39,
+      "median_delta_ms": -124.62,
+      "baseline": {
+        "updates": 42,
+        "p50_ms": 172.33,
+        "p95_ms": 346.39,
+        "p99_ms": 384.57,
+        "max_ms": 388.09,
+        "late": 13,
+        "late_pct": 30.952
+      },
+      "fast": {
+        "updates": 42,
+        "p50_ms": 49.56,
+        "p95_ms": 657.81,
+        "p99_ms": 1450.16,
+        "max_ms": 1487.64,
+        "late": 3,
+        "late_pct": 7.143
+      }
+    },
+    {
+      "prepared_audio_histogram": {
+        "104": 41,
+        "52": 2
+      },
+      "changed_cuts": 0,
+      "faster": 43,
+      "median_delta_ms": -114.08,
+      "baseline": {
+        "updates": 43,
+        "p50_ms": 167.82,
+        "p95_ms": 234.93,
+        "p99_ms": 255.84,
+        "max_ms": 268.77,
+        "late": 10,
+        "late_pct": 23.256
+      },
+      "fast": {
+        "updates": 43,
+        "p50_ms": 50.76,
+        "p95_ms": 90.74,
+        "p99_ms": 110.71,
+        "max_ms": 124.08,
+        "late": 0,
+        "late_pct": 0.0
+      }
+    }
+  ]
+}

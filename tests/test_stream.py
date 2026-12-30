@@ -276,16 +276,78 @@ def test_attention_handoff_selects_one_or_two_whole_windows_and_corresponding_te
     )
 
 
+@pytest.mark.parametrize("eviction", ["fixed", "attention"])
+def test_text_cut_tracks_actual_audio_cut_and_only_changes_hidden_prompt(eviction):
+    class Tracking(Spy):
+        calls = 0
+
+        def audio_attention(self, cache, ids, audio_tokens):
+            self.calls += 1
+            assert audio_tokens == 4 and bytes(ids) == b"abcdefgh"
+            assert cache == [1, 2, 101, 102, 103, 104]
+            return np.stack([np.eye(4)[[0, 1, 1, 2, 2, 3, 3, 3]]] * 2)
+
+    backend = Tracking(b"ab", b"cd", b"ef", b"gh", b"ij")
+    stream = Stream(
+        backend,
+        StreamConfig(
+            segment_ms=4000,
+            overlap_ms=2000,
+            rollback_tokens=0,
+            eviction=eviction,
+            text_alignment="attention",
+        ),
+    )
+    events = stream.feed(np.zeros(5 * 16000)) + stream.finish()
+    assert backend.calls == 1
+    assert [e.text for e in events if e.final] == ["abcdefgh", "ij"]
+    change = events[4].handoff
+    assert change.retained_windows == 2 and change.dropped_text_tokens == 3
+    assert change.alignment.audio_cut == 2 and change.alignment.lexical_cut == 4
+    assert change.alignment.reason == "attention" and not change.alignment.cached
+    assert events[5].context_tokens == 5
+    assert events[5].stats.evicted_audio == change.alignment.audio_cut
+    assert backend.prefills[-1] == [1, 2, 103, 104, 105, 3, 4, *b"defgh"]
+
+
+@pytest.mark.parametrize("policy", ["lexical", "attention"])
+def test_capped_text_and_disabled_alignment_never_run_probes(policy):
+    backend = Spy(b"ab", b"cd", b"ef", b"gh", b"i")
+
+    def unexpected(*args):
+        pytest.fail("Unexpected probe")
+
+    backend.audio_attention = unexpected
+    cfg = StreamConfig(
+        segment_ms=4000,
+        overlap_ms=2000,
+        rollback_tokens=0,
+        max_new_tokens=2 if policy == "attention" else 8,
+        text_alignment=policy,
+    )
+    stream = Stream(backend, cfg)
+    events = stream.feed(np.zeros(5 * 16000)) + stream.finish()
+    alignment = events[4].handoff.alignment
+    if policy == "attention":
+        assert alignment.reason == "insufficient_evidence" and alignment.cut == 4
+    else:
+        assert alignment is None
+
+
 def test_bad_eviction_configuration():
     for extra in (
         {"eviction": "unknown"},
         {"attention_coverage": 0},
         {"eviction": "attention", "overlap_ms": 1000},
+        {"text_alignment": "unknown"},
+        {"text_alignment": "attention"},
     ):
         with pytest.raises(ValueError):
             StreamConfig(**extra)
     with pytest.raises(ValueError, match="does not support"):
         Stream(Spy(), StreamConfig(eviction="attention", overlap_ms=2000))
+    with pytest.raises(ValueError, match="does not support"):
+        Stream(Spy(), StreamConfig(text_alignment="attention", overlap_ms=2000))
 
 
 def test_agreement_does_not_commit_an_error_on_first_appearance():
@@ -435,6 +497,77 @@ def test_draft_only_replays_unconfirmed_suffix_and_never_crosses_a_handoff():
     assert backend.drafts == [tuple(b"cd")]
     assert events[-1].segment == 1 and events[-1].stats.draft_tokens == 0
     assert events[-1].stats.replayed_audio > 0
+
+
+@pytest.mark.parametrize(("suffix", "accepted"), [(b"d!?", 2), (b"dx", 1), (b"z", 0), (b"", 0)])
+def test_fast_rollover_verifies_only_the_mutable_tail(suffix, accepted):
+    model = DraftSpy(b"abcd", b"cd!", suffix)
+    cfg = StreamConfig(
+        rollback_tokens=2, draft_tokens=8, segment_ms=2000, overlap_ms=1000, fast_rollover=True
+    )
+    stream = Stream(model, cfg)
+    *_, boundary, first = stream.feed(np.zeros(48000))
+    assert boundary.final and boundary.text == "abc"
+    assert boundary.handoff.prepared_audio == 0
+    assert model.drafts == [tuple(b"cd"), tuple(b"d!")]
+    assert first.stats.accepted_tokens == accepted and first.stats.replayed_audio == 1
+    assert first.text == suffix.decode()
+    assert model.caches[-1] == [1, 2, 102, 103]
+
+
+@pytest.mark.parametrize("prepared", [0, 1, 2])
+def test_fast_rollover_rebuilds_a_fresh_prefix_and_replays_only_missing_audio(prepared):
+    backend = Spy(b"a", b"b", b"c", b"d", b"e", b"f")
+    built = []
+
+    def prefill(cache, head, audio):
+        built.append((*head, *audio[:, 0]))
+        cache.extend(built[-1])
+
+    backend.prefill_audio_kv = prefill
+    cfg = StreamConfig(segment_ms=3000, overlap_ms=2000, fast_rollover=True)
+    stream = Stream(backend, cfg)
+    stream.feed(np.zeros(16000))
+    assert stream.prepare_overlap() == 0
+    for i in (1, 2):
+        stream.feed(np.zeros(16000))
+        if i <= prepared:
+            assert stream.prepare_overlap() == 1
+            assert stream.prepare_overlap() == 0
+    assert built == [(1, 2, 102), (103,)][:prepared]
+    assert stream.rollover_due
+    handoff, first = stream.feed(np.zeros(16000))
+    assert handoff.handoff.prepared_audio == first.stats.cached_audio == prepared
+    assert first.stats.replayed_audio == 2 - prepared
+    assert first.stats.evicted_audio == 1
+    assert backend.prefills[-1][:7] == [1, 2, 102, 103, 104, 3, 4]
+    assert stream.prepare_overlap() == 2
+    stream.feed(np.zeros(16000))
+    assert backend.prefills[-1][:7] == [1, 2, 103, 104, 105, 3, 4]
+
+
+def test_fast_rollover_requires_fixed_audio_overlap():
+    with pytest.raises(ValueError, match="fixed audio"):
+        StreamConfig(fast_rollover=True)
+    with pytest.raises(ValueError, match="fixed audio"):
+        StreamConfig(fast_rollover=True, eviction="attention", overlap_ms=2000)
+
+
+def test_rollover_rejects_prebuilt_kv_if_the_audio_window_changed():
+    from qwen_asr_streamkit.decoding import Decoder
+
+    backend = Spy(b"a", b"b", b"c", b"d")
+    backend.prefill_audio_kv = lambda cache, head, audio: cache.extend((*head, *audio[:, 0]))
+    decoder = Decoder(backend, keep_windows=2)
+    for _ in range(2):
+        decoder.step(np.zeros(16000), (), 16, seal=True)
+    assert decoder.prepare_overlap(2) == 2
+    # A later seal shifts the retained windows by one. Lengths alone still match.
+    decoder.step(np.zeros(16000), (), 16, seal=True)
+    decoder.rollover()
+    first = decoder.step(np.zeros(16000), (), 16, seal=True)
+    assert first.cached_audio == 0 and first.replayed_audio == 2
+    assert backend.prefills[-1] == [1, 2, 102, 103, 104, 3, 4]
 
 
 def test_draft_caps_proposal_length_and_preserves_token_budget():

@@ -41,6 +41,12 @@ Issues = "https://github.com/Zhenqiang-Weng/qwen-asr-streamkit/issues"
 where = ["src"]
 include = ["qwen_asr_streamkit", "qwen_asr_streamkit.*"]
 
+[tool.setuptools.package-data]
+qwen_asr_streamkit = ["web/*.html", "web/*.css", "web/*.js", "web/*.mjs"]
+
+[tool.setuptools.data-files]
+"share/qwen-asr-streamkit" = ["examples/fleurs-cmn.wav", "MEDIA.md"]
+
 [tool.pytest.ini_options]
 pythonpath = ["src", "."]
 testpaths = ["tests"]

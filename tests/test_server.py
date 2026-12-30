@@ -36,6 +36,27 @@ def wav(samples=3200, rate=16000):
     return buf.getvalue()
 
 
+def test_fast_rollover_health_and_websocket_handoff(echo):
+    config = StreamConfig(chunk_ms=200, segment_ms=400, overlap_ms=200, fast_rollover=True)
+    echo.prefill_audio_kv = lambda cache, head, audio: cache.extend((*head, *audio[:, 0]))
+    with client(echo, config=config) as api:
+        with api.websocket_connect(WS) as ws:
+            assert ws.receive_json()["fast_rollover"] is True
+            for block in "BC":
+                ws.send_bytes(pcm(block))
+                assert ws.receive_json()["type"] == "partial"
+            ws.send_bytes(pcm("D"))
+            final = ws.receive_json()
+            assert final["type"] == "final" and final["handoff"]["prepared_audio"] == 1
+            assert ws.receive_json()["end_ms"] == 600
+            ws.send_json({"type": "finish"})
+            assert ws.receive_json()["type"] == "final"
+            assert ws.receive_json()["type"] == "done"
+        status = api.get("/health").json()
+        assert status["fast_rollover"] and status["prepared_audio_tokens"] >= 1
+        assert status["preparation_failures"] == 0
+
+
 def test_openapi_matches_package_version(echo):
     project = Path(__file__).resolve().parents[1] / "pyproject.toml"
     with client(echo) as api:
@@ -44,6 +65,24 @@ def test_openapi_matches_package_version(echo):
         content = schema["paths"][HTTP]["post"]["responses"]["200"]["content"]
         assert "text/event-stream" in content and "application/json" in content
         assert schema["info"]["version"] == tomllib.loads(project.read_text())["project"]["version"]
+
+
+def test_web_demo_assets_and_sample_do_not_start_inference(echo):
+    sample = Path(__file__).resolve().parents[1] / "examples" / "fleurs-cmn.wav"
+    with client(echo, max_upload_mib=2) as api:
+        page = api.get("/")
+        assert "实时语音转写" in page.text
+        for path in ("/demo", "/demo/", "/demo/index.html"):
+            assert api.get(path).content == page.content
+        for asset in ("app.mjs", "audio.mjs", "session.mjs", "visuals.mjs", "capture.js"):
+            script = api.get("/demo/" + asset)
+            assert script.status_code == 200 and "javascript" in script.headers["content-type"]
+        assert api.get("/demo/style.css").headers["content-type"].startswith("text/css")
+        assert api.get("/demo/sample.wav").content == sample.read_bytes()
+        assert api.get("/demo/%2e%2e/server.py").status_code == 404
+        health = api.get("/health").json()
+        assert health["active_sessions"] == 0 and health["max_upload_bytes"] == 2 * 1024**2
+        assert not echo.inputs
 
 
 def test_wav_and_segment_finalization(echo):
@@ -97,6 +136,30 @@ def test_streaming_upload_matches_socket_and_json_across_segments(echo):
         result = api.post(HTTP, files=files, data={"stream": "false"}).json()
         assert result["text"] == "".join(e["text"] for e in events if e["type"] == "final")
         assert result["text"] == "甲\n乙甲\n乙"
+
+
+@pytest.mark.parametrize("policy", ["lexical", "attention"])
+def test_handoff_reports_only_cut_metadata_on_segment_final(echo, policy):
+    echo.audio_attention = lambda cache, ids, n: np.stack([np.eye(n)] * 2)
+    config = StreamConfig(
+        chunk_ms=200, segment_ms=1600, overlap_ms=600, rollback_tokens=0, text_alignment=policy
+    )
+    with client(echo, config=config) as api:
+        assert api.get("/health").json()["text_alignment"] == policy
+        response = api.post(HTTP, files={"file": wav(9 * 3200)}, data={"stream": "true"})
+        events = sse_events(response)
+        assert events[0]["text_alignment"] == policy
+        (roll,) = [e for e in events if "handoff" in e]
+        assert roll["type"] == "final" and roll["segment"] == 0
+        assert roll["handoff"]["compute_ms"] >= 0
+        assert roll["handoff"]["retained_windows"] == 3
+        assert roll["handoff"]["dropped_text_tokens"] == 5
+        if policy == "lexical":
+            assert roll["handoff"]["alignment"] is None
+        else:
+            assert roll["handoff"]["alignment"] == dict(
+                audio_cut=5, lexical_cut=5, cut=5, reason="attention", cached=False
+            )
 
 
 def test_sse_validation_and_capacity_happen_before_streaming(echo):
