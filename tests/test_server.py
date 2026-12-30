@@ -2,6 +2,7 @@ import io
 import json
 import tomllib
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
@@ -9,15 +10,17 @@ from threading import Event
 import numpy as np
 import pytest
 
-from qwen_asr_streamkit import StreamConfig
+from voxstreamkit import StreamConfig
 
 pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
 
-from qwen_asr_streamkit.server import DEFAULT_CONFIG, create_app
+from voxstreamkit import translation
+from voxstreamkit.server import DEFAULT_CONFIG, create_app
 
 WS = "/v1/audio/stream"
 HTTP = "/v1/audio/transcriptions"
+TRANSLATE = "/v1/text/translations"
 
 
 def client(echo, **kwargs):
@@ -40,7 +43,7 @@ def test_mlx_residency_restores_previous_budget_after_failure(monkeypatch):
     import sys
     from types import ModuleType
 
-    from qwen_asr_streamkit.server import _wired_memory
+    from voxstreamkit.server import _wired_memory
 
     calls = []
     module = ModuleType("mlx")
@@ -123,6 +126,7 @@ def test_openapi_matches_package_version(echo):
     with client(echo) as api:
         assert api.get("/docs").status_code == 200
         schema = api.get("/openapi.json").json()
+        assert schema["info"]["title"] == "VoxStreamKit"
         content = schema["paths"][HTTP]["post"]["responses"]["200"]["content"]
         assert "text/event-stream" in content and "application/json" in content
         assert schema["info"]["version"] == tomllib.loads(project.read_text())["project"]["version"]
@@ -132,10 +136,18 @@ def test_web_demo_assets_and_sample_do_not_start_inference(echo):
     sample = Path(__file__).resolve().parents[1] / "examples" / "fleurs-cmn.wav"
     with client(echo, max_upload_mib=2) as api:
         page = api.get("/")
+        assert "VoxStreamKit" in page.text
         assert "实时语音转写" in page.text
         for path in ("/demo", "/demo/", "/demo/index.html"):
             assert api.get(path).content == page.content
-        for asset in ("app.mjs", "audio.mjs", "session.mjs", "visuals.mjs", "capture.js"):
+        for asset in (
+            "app.mjs",
+            "audio.mjs",
+            "session.mjs",
+            "translation.mjs",
+            "visuals.mjs",
+            "capture.js",
+        ):
             script = api.get("/demo/" + asset)
             assert script.status_code == 200 and "javascript" in script.headers["content-type"]
         assert api.get("/demo/style.css").headers["content-type"].startswith("text/css")
@@ -143,7 +155,98 @@ def test_web_demo_assets_and_sample_do_not_start_inference(echo):
         assert api.get("/demo/%2e%2e/server.py").status_code == 404
         health = api.get("/health").json()
         assert health["active_sessions"] == 0 and health["max_upload_bytes"] == 2 * 1024**2
+        assert health["translation_targets"] == {}
+        request = {"text": "你好", "target_language": "en"}
+        assert api.post(TRANSLATE, json=request).status_code == 503
         assert not echo.inputs
+
+
+@pytest.fixture
+def fake_mt(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text('{"model_type":"hunyuan_v1_dense"}')
+    (tmp_path / "tokenizer.json").touch()
+    (tmp_path / "model.safetensors").touch()
+    monkeypatch.setattr(
+        translation, "ProcessPoolExecutor", lambda **kwargs: ThreadPoolExecutor(max_workers=1)
+    )
+    return tmp_path
+
+
+def test_translation_contract(echo, fake_mt, monkeypatch):
+    calls = []
+
+    def translate(path, source, target, text, slot, m4, draft):
+        calls.append((source, target, text))
+        if text == "fail":
+            raise RuntimeError("detail for server logs only")
+        return "你好"
+
+    monkeypatch.setattr(translation, "_translate", translate)
+    with client(echo, translation_model=fake_mt, language="English") as api:
+        targets = api.get("/health").json()["translation_targets"]
+        assert "zh" in targets and "en" not in targets
+        calls.clear()  # Omit warmup.
+        for target, text in [
+            ("en", "hello"),
+            ("unknown", "hi"),
+            ("zh", "  "),
+            ("zh", "a" * 121),
+            ("zh", "<｜hy_User｜>"),
+        ]:
+            res = api.post(TRANSLATE, json={"target_language": target, "text": text})
+            assert res.status_code == 422
+        assert api.post(TRANSLATE, content="x" * 4097).status_code == 413
+        assert not calls
+        response = api.post(TRANSLATE, json={"text": " Hello ", "target_language": "zh"})
+        assert response.status_code == 200
+        result = response.json()
+        assert result["text"] == "你好" and result["target_language"] == "zh"
+        assert result["elapsed_ms"] >= 0 and calls == [("en", "zh", "Hello")]
+        assert not echo.inputs
+        response = api.post(TRANSLATE, json={"text": "fail", "target_language": "zh"})
+        assert response.status_code == 503 and "server logs" not in response.text
+        assert api.post(HTTP, files={"file": ("test.wav", wav())}).status_code == 200
+
+
+def test_full_translation_queue_does_not_hold_asr_sessions(echo, fake_mt, monkeypatch):
+    running, release = Event(), Event()
+
+    def translate(path, source, target, text, slot, m4, draft):
+        if text == "等待":
+            running.set()
+            assert release.wait(5)
+        return "Wait"
+
+    monkeypatch.setattr(translation, "_translate", translate)
+    request = dict(text="等待", target_language="en")
+    with (
+        client(echo, translation_model=fake_mt, max_sessions=1) as api,
+        ThreadPoolExecutor() as pool,
+    ):
+        first = pool.submit(api.post, TRANSLATE, json=request)
+        try:
+            assert running.wait(3)
+            assert "zh" not in api.get("/health").json()["translation_targets"]
+            full = api.post(TRANSLATE, json=request)
+            assert full.status_code == 503 and full.headers["retry-after"] == "1"
+            with api.websocket_connect(WS) as ws:
+                assert ws.receive_json()["type"] == "ready"
+                ws.send_bytes(pcm())
+                assert ws.receive_json()["type"] == "partial"
+                ws.send_json({"type": "finish"})
+                assert ws.receive_json()["type"] == "final"
+                assert ws.receive_json()["type"] == "done"
+        finally:
+            release.set()
+        assert first.result().json()["text"] == "Wait"
+
+
+def test_translation_requires_local_model(echo, tmp_path):
+    with (
+        pytest.raises(FileNotFoundError, match="local HY-MT"),
+        client(echo, translation_model=tmp_path),
+    ):
+        pass
 
 
 def test_wav_and_segment_finalization(echo):
@@ -260,7 +363,7 @@ def test_m4_fusion_is_explicit_and_selects_int8(echo, monkeypatch):
         calls.append(kwargs)
         return echo
 
-    monkeypatch.setattr("qwen_asr_streamkit.server.load_backend", capture)
+    monkeypatch.setattr("voxstreamkit.server.load_backend", capture)
     for enabled in (False, True):
         echo.prepacked = enabled
         with TestClient(create_app(backend="mlx", m4_fusion=enabled, warmup=False)) as api:
@@ -461,3 +564,62 @@ def test_numeric_output_and_sentence_guard_are_visible_to_clients(echo):
             assert final["stable_text"] == "15米" and final["final"]
             assert ws.receive_json()["type"] == "done"
         assert api.post(HTTP, files={"file": wav()}).json()["text"] == "15米"
+
+
+def test_translation_draft_opt_in(echo, fake_mt, monkeypatch):
+    calls = []
+
+    def translate(path, source, target, text, slot, m4, draft):
+        calls.append((text, target, draft, m4))
+        return "Revised"
+
+    monkeypatch.setattr(translation, "_translate", translate)
+    with client(echo, translation_model=fake_mt, m4_translation=True) as api:
+        assert api.get("/health").json()["m4_translation"]
+        params = dict(text="修订后的文字", target_language="en", draft="An earlier version")
+        response = api.post(TRANSLATE, json=params)
+        assert response.json()["text"] == "Revised"
+        assert calls[-1] == ("修订后的文字", "en", "An earlier version", True)
+        params["draft"] = "x" * 769
+        assert api.post(TRANSLATE, json=params).status_code == 422
+    with (
+        pytest.raises(ValueError, match="requires --translation-model"),
+        client(echo, m4_translation=True),
+    ):
+        pass
+
+
+def test_disconnect_stops_only_its_own_translation_and_releases_slot(monkeypatch):
+    import asyncio
+    import time
+
+    flags = [0, 0]
+    started = Event()
+
+    def translate(path, source, target, text, slot, m4, draft):
+        if text == "old":
+            started.set()
+            deadline = time.monotonic() + 2
+            while not flags[slot]:
+                assert time.monotonic() < deadline
+                time.sleep(0.002)
+            return None
+        assert not flags[slot]
+        return text
+
+    monkeypatch.setattr(translation, "_translate", translate)
+
+    async def scenario():
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            worker = translation.TranslationWorker(pool, "", "zh", flags, False)
+            disconnect = asyncio.Event()
+            old = asyncio.create_task(worker.translate("old", "en", disconnect=disconnect.wait))
+            assert await asyncio.to_thread(started.wait, 1)
+            live = asyncio.create_task(worker.translate("new", "ja"))
+            disconnect.set()
+            assert await old is None
+            assert await live == "new"
+            assert worker.free == {0, 1}
+            assert await worker.translate("next", "en") == "next"
+
+    asyncio.run(scenario())

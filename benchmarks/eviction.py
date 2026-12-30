@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import numpy as np
 
-from qwen_asr_streamkit import StreamConfig, load_backend
+from voxstreamkit import StreamConfig, load_backend
 
 if __package__:
     from .compare import accuracy, distance, normalize
@@ -145,7 +145,7 @@ def main():
 
 
 def play_stream(model, config, samples, path, paced):
-    from qwen_asr_streamkit import Stream
+    from voxstreamkit import Stream
 
     play(Stream(model, config), samples[:80000], paced=False)
     record(model, samples, config, path, paced)

@@ -5,7 +5,7 @@ from threading import get_ident
 import numpy as np
 import pytest
 
-from qwen_asr_streamkit.decoding import Prompt
+from voxstreamkit.decoding import Prompt
 
 
 class _Cache(list):

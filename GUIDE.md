@@ -1,4 +1,4 @@
-# Qwen ASR StreamKit 使用指南
+# VoxStreamKit 使用指南
 
 [返回项目首页](README.md) · [安装与权重](#安装与权重) · [流式上下文](#新音频怎样插进解码上下文) · [Python 接入](#接入-python-服务)
 
@@ -8,18 +8,18 @@
 
 ~~~bash
 # 本地中文录音，按 20 ms 一包回放，文件模式不等待真实时钟
-.venv/bin/qwen-asr-streamkit examples/fleurs-cmn.wav
+.venv/bin/voxstreamkit examples/fleurs-cmn.wav
 
 # Apple Silicon，500 ms 刷新，1 秒固化一次音频，解码器 8 位量化
-.venv/bin/qwen-asr-streamkit --mic --backend mlx --mlx-bits 8 --chunk-ms 500 --window-chunks 2
+.venv/bin/voxstreamkit --mic --backend mlx --mlx-bits 8 --chunk-ms 500 --window-chunks 2
 
 # 观察每轮 token 和计算时间
-.venv/bin/qwen-asr-streamkit examples/fleurs-cmn.wav --backend mlx --mlx-bits 8 \
+.venv/bin/voxstreamkit examples/fleurs-cmn.wav --backend mlx --mlx-bits 8 \
   --chunk-ms 500 --window-chunks 2 --warmup --json
 
 # 在同一份权重上切换运行设备
-.venv/bin/qwen-asr-streamkit examples/fleurs-cmn.wav --backend torch --device mps
-.venv/bin/qwen-asr-streamkit examples/fleurs-cmn.wav --backend torch --device cpu
+.venv/bin/voxstreamkit examples/fleurs-cmn.wav --backend torch --device mps
+.venv/bin/voxstreamkit examples/fleurs-cmn.wav --backend torch --device cpu
 ~~~
 
 麦克风模式会先加载并预热，看到 `Listening` 后开始说话。首次使用可能需要授予终端麦克风权限。按 Ctrl+C 停止采集并处理尾包。输入队列最多缓冲 5 秒，溢出会报错。麦克风音频不会自动保存。
@@ -27,7 +27,7 @@
 文件输入只接受 16 kHz、16 位、单声道 PCM WAV。标准输入使用 `-`，接收无文件头的同规格小端 PCM。例如安装了 FFmpeg 时可以转换其他音频格式。
 
 ~~~bash
-ffmpeg -v error -i recording.m4a -ac 1 -ar 16000 -f s16le - | .venv/bin/qwen-asr-streamkit - --json
+ffmpeg -v error -i recording.m4a -ac 1 -ar 16000 -f s16le - | .venv/bin/voxstreamkit - --json
 ~~~
 
 ## 200 ms 与 500 ms 实时模式
@@ -35,7 +35,7 @@ ffmpeg -v error -i recording.m4a -ac 1 -ar 16000 -f s16le - | .venv/bin/qwen-asr
 M4 上单路低延迟显示可用 200 ms。需要留出更多算力给其他程序时，将下面的参数换成 `--chunk-ms 500 --window-chunks 8`。两种模式都保持 4 秒编码窗口。正式确认仍会等待后续文字，界面应区分 `text` 和 `stable_text`。
 
 ~~~bash
-.venv/bin/qwen-asr-streamkit --mic --backend mlx --mlx-bits 8 \
+.venv/bin/voxstreamkit --mic --backend mlx --mlx-bits 8 \
   --chunk-ms 200 --window-chunks 20 --segment-ms 24000 --overlap-ms 8000 \
   --encoder-cache exact --text-kv replay --json
 ~~~
@@ -47,7 +47,7 @@ M4 上单路低延迟显示可用 200 ms。需要留出更多算力给其他程�
 若需要更接近 1 秒刷新时的终稿，可以把预览和确认分开。下面的配置每 500 ms 更新 `text`，每 1000 ms 才尝试扩展 `stable_text`。两批连续录音上的归一化终稿都与 1 秒基线相同，但确认会变晚。详见[字错率复核与确认延迟](benchmarks/COMMIT.md)。
 
 ~~~bash
-.venv/bin/qwen-asr-streamkit --mic --backend mlx --mlx-bits 8 \
+.venv/bin/voxstreamkit --mic --backend mlx --mlx-bits 8 \
   --chunk-ms 500 --window-chunks 8 --commit-ms 1000 \
   --segment-ms 24000 --overlap-ms 8000 --json
 ~~~
@@ -67,7 +67,7 @@ M4 上单路低延迟显示可用 200 ms。需要留出更多算力给其他程�
 用 `--draft-tokens 8` 可以在一次前向计算中检查上一轮未确认的最多 8 个 token。Python 使用 `StreamConfig(draft_tokens=8, ...)`。默认值 0 保留逐 token 解码。
 
 ~~~bash
-.venv/bin/qwen-asr-streamkit --mic --backend mlx --mlx-bits 8 \
+.venv/bin/voxstreamkit --mic --backend mlx --mlx-bits 8 \
   --chunk-ms 200 --window-chunks 20 --commit-ms 1000 \
   --segment-ms 24000 --overlap-ms 8000 --draft-tokens 8 --json
 ~~~
@@ -81,7 +81,7 @@ MLX 和 PyTorch 都支持此模式。热词、末端重打分以及 `--text-kv s
 在上面 200 ms 预览、1000 ms 确认的命令里加 `--adaptive-rollback` 可以单独试动态回退。换成 `--beam-size 2`、`3` 或 `4` 会同时开启动态回退和局部搜索。两项均默认关闭。Python 对应 `StreamConfig(adaptive_rollback=True, ...)` 或 `StreamConfig(beam_size=2, ...)`。
 
 ~~~bash
-.venv/bin/qwen-asr-streamkit examples/fleurs-cmn.wav --backend mlx --mlx-bits 8 \
+.venv/bin/voxstreamkit examples/fleurs-cmn.wav --backend mlx --mlx-bits 8 \
   --chunk-ms 200 --window-chunks 20 --commit-ms 1000 \
   --segment-ms 24000 --overlap-ms 8000 --draft-tokens 8 \
   --rollback-tokens 4 --beam-size 2 --json
@@ -98,7 +98,7 @@ MLX 和 PyTorch 都按候选批量执行。使用 `--text-kv replay` 并保留�
 `--fusion-rounds 3`、`4` 或 `5` 缓存最近 N 次音频更新的候选和原始对数概率，每次更新还包含当前轮的新预测。默认值 0 关闭融合。下面的例子每 200 ms 预览、每 1000 ms 检查确认点。只复核将要确认的文字，固定保留最后 4 个 token。
 
 ~~~bash
-.venv/bin/qwen-asr-streamkit examples/fleurs-cmn.wav --backend mlx --mlx-bits 8 \
+.venv/bin/voxstreamkit examples/fleurs-cmn.wav --backend mlx --mlx-bits 8 \
   --chunk-ms 200 --window-chunks 20 --commit-ms 1000 \
   --segment-ms 24000 --overlap-ms 8000 --draft-tokens 8 \
   --rollback-tokens 4 --fusion-rounds 4 --top-k 5 --json
@@ -115,13 +115,13 @@ Python 中使用 `StreamConfig(fusion_rounds=4, top_k=5, ...)`。`stream.tail_pr
 M4 上建议先试 24 秒上下文，保留 8 秒重叠，使用精确的音频前端缓存和文本重放。以下命令还启用了热词和末端评分。默认配置仍是 30 秒硬切段，无热词、无重打分。[长语音实验记录、字错率和延迟图](benchmarks/README.md) 给出了选择依据和数据限制。
 
 ~~~bash
-.venv/bin/qwen-asr-streamkit --mic --backend mlx --mlx-bits 8 \
+.venv/bin/voxstreamkit --mic --backend mlx --mlx-bits 8 \
   --chunk-ms 1000 --window-chunks 4 --segment-ms 24000 --overlap-ms 8000 \
   --encoder-cache exact --text-kv replay \
   --hotword 林清 --hotword 改乘 --hotword-bonus 3 --history-weight 0 --profile --json
 
 # 可选。自行准备会议发言测试音频后，使用相同滑窗
-.venv/bin/qwen-asr-streamkit benchmarks/data/speech.wav --backend mlx --mlx-bits 8 \
+.venv/bin/voxstreamkit benchmarks/data/speech.wav --backend mlx --mlx-bits 8 \
   --chunk-ms 1000 --window-chunks 4 --segment-ms 24000 --overlap-ms 8000 \
   --hotword 慕安会 --hotword 多极化 --hotword-bonus 3 --history-weight 0 --profile --json
 ~~~
@@ -146,7 +146,7 @@ M4 上建议先试 24 秒上下文，保留 8 秒重叠，使用精确的音频�
 **末端评分。** 当前候选的对数概率加上 `history_weight × 上轮同 token 的概率`，在线阶段给匹配的热词前缀有限加分。流结束或硬切段时复用原路径的分数，在未确认尾巴中选择一个接近的分叉点，最多再试一条续写。新路径重新计算分叉后的条件概率，两条路径都计入 EOS，完整热词才获得最终奖励。已确认字符保持不变。滑窗交接只发布稳定前缀，尾巴留到下一轮。当前没有自动端点检测。对话服务应在真实端点调用 `finish()`。
 
 ~~~python
-from qwen_asr_streamkit import Stream, StreamConfig, load_backend
+from voxstreamkit import Stream, StreamConfig, load_backend
 
 model = load_backend("models/Qwen3-ASR-0.6B-hf", backend="mlx", mlx_bits=8, mlx_cache_mib=128)
 stream = Stream(model, StreamConfig(
@@ -179,39 +179,39 @@ uv sync --locked --python 3.12 --all-extras
 MLX 和 PyTorch 共用通义千问 [Qwen3-ASR-0.6B 的 Transformers 原生权重](https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf)。下载时请保留模型名末尾的 `-hf`，普通版的权重键和配置结构不同。下面固定到演示和实测使用的版本，下载一次即可，推理期间只读本地文件。
 
 ~~~bash
-export QWEN_ASR_STREAMKIT_MODEL="models/Qwen3-ASR-0.6B-hf"
+export VOXSTREAMKIT_MODEL="models/Qwen3-ASR-0.6B-hf"
 .venv/bin/hf download Qwen/Qwen3-ASR-0.6B-hf \
   --revision 7f1569a48a89f3e3f4dc3a5c9d28bddd903bc76c \
   --include '*.json' --include '*.safetensors' --include '*.jinja' \
-  --local-dir "$QWEN_ASR_STREAMKIT_MODEL"
+  --local-dir "$VOXSTREAMKIT_MODEL"
 ~~~
 
-路径优先级为 `--model`、`QWEN_ASR_STREAMKIT_MODEL`、当前目录下的 `models/Qwen3-ASR-0.6B-hf`。`model.safetensors` 的 SHA-256 为 `d3f212dd20abecd315d830bc54ae3865e56ebfc3276484e57b771288ba27fd35`。
+路径优先级为 `--model`、`VOXSTREAMKIT_MODEL`、当前目录下的 `models/Qwen3-ASR-0.6B-hf`。`model.safetensors` 的 SHA-256 为 `d3f212dd20abecd315d830bc54ae3865e56ebfc3276484e57b771288ba27fd35`。
 
 ### MLX INT8 预处理
 
 Apple Silicon 可以提前完成音频权重布局转换、解码器 INT8 量化和投影合并。导出目录包含配置、分词器和一个约 960 MiB 的权重文件。源目录保持不变。指定一个尚不存在的输出目录，转换只需执行一次。
 
 ~~~bash
-.venv/bin/qwen-asr-streamkit pack-mlx \
-  --model "$QWEN_ASR_STREAMKIT_MODEL" \
+.venv/bin/voxstreamkit pack-mlx \
+  --model "$VOXSTREAMKIT_MODEL" \
   --output models/Qwen3-ASR-0.6B-mlx-int8
 ~~~
 
 在 `--model` 中指定新目录即可使用。程序自动识别 INT8，单次转写、服务和 Python 接口共用同一份权重。
 
 ~~~bash
-.venv/bin/qwen-asr-streamkit examples/fleurs-cmn.wav \
+.venv/bin/voxstreamkit examples/fleurs-cmn.wav \
   --backend mlx --model models/Qwen3-ASR-0.6B-mlx-int8
 
 # 需要安装 api 扩展
-.venv/bin/qwen-asr-streamkit serve --backend mlx \
+.venv/bin/voxstreamkit serve --backend mlx \
   --model models/Qwen3-ASR-0.6B-mlx-int8 \
   --preview-cache --batch-wait-ms 1 --max-batch-size 4
 ~~~
 
 ~~~python
-from qwen_asr_streamkit import load_backend
+from voxstreamkit import load_backend
 
 model = load_backend("models/Qwen3-ASR-0.6B-mlx-int8", backend="mlx")
 ~~~
@@ -244,8 +244,8 @@ model = load_backend("models/Qwen3-ASR-0.6B-mlx-int8", backend="mlx")
 
 ~~~python
 from pathlib import Path
-from qwen_asr_streamkit import Stream, StreamConfig, load_backend
-from qwen_asr_streamkit.inputs import wav_packets
+from voxstreamkit import Stream, StreamConfig, load_backend
+from voxstreamkit.inputs import wav_packets
 
 model = load_backend("models/Qwen3-ASR-0.6B-hf", backend="auto", language="zh")
 # 每个连接各建一个 Stream，模型只加载一次
@@ -257,7 +257,7 @@ for event in stream.finish():
     print(event.segment, event.text, event.final)
 ~~~
 
-`feed` 接受任意长度的一维 16 kHz NumPy 数组，类型为 int16 或归一化浮点数。接口同步执行，需要并发采集时在输入与推理之间使用队列。每个会话按顺序调用。独立调用 `Stream.feed` 逐路执行，`serve` 通过 [DynamicBatcher](src/qwen_asr_streamkit/batching.py) 在每次语言模型前向计算前重新组批。
+`feed` 接受任意长度的一维 16 kHz NumPy 数组，类型为 int16 或归一化浮点数。接口同步执行，需要并发采集时在输入与推理之间使用队列。每个会话按顺序调用。独立调用 `Stream.feed` 逐路执行，`serve` 通过 [DynamicBatcher](src/voxstreamkit/batching.py) 在每次语言模型前向计算前重新组批。
 
 `--json` 将每个事件作为一行 JSON 写入 stdout，加载时间、警告和实时率写入 stderr。按 `segment` **替换**当前展示的 `text`。`stable_text` 是这一段不再回退的前缀，只有 `final=true` 时才将整段追加到最终稿。`end_ms` 对应已经消耗的真实音频长度。流恰好在块边界结束时，`finish()` 的 `stats` 为空。开启末端评分时仍可修改尚未确认的尾巴，额外耗时单列在 `revision`。重复收尾不产生事件。
 
@@ -279,10 +279,10 @@ if event.stats is not None:
 | `--backend mlx` | 苹果 GPU，文件和麦克风模式默认 FP16，`serve` 默认 INT8。`--mlx-bits 4` 或 `8` 仅在内存里量化语言模型。音频塔保留 FP16 |
 | `--backend torch` | 自动依次检查 CUDA、MPS、CPU。可通过 `--device` 指定。CPU 使用 FP32，GPU 使用 FP16 |
 
-- [stream.py](src/qwen_asr_streamkit/stream.py) 管理 PCM 缓冲、可修订文本和分段。
-- [encoder.py](src/qwen_asr_streamkit/encoder.py) 管理 Mel、卷积与分块注意力缓存。[handoff.py](src/qwen_asr_streamkit/handoff.py) 将语音窗口边界映射到可保留的文本前缀。[rescore.py](src/qwen_asr_streamkit/rescore.py) 管理 top-k 概率、热词和末端备选路径。
-- [decoding.py](src/qwen_asr_streamkit/decoding.py) 定义 `Backend` 协议与统一的解码和缓存裁剪逻辑。新后端提供 `prompt`、`decode`、`new_cache`、`encode_audio`、`forward` 和 `crop` 后就能直接传给 `Stream`。进阶接口见 `IncrementalBackend`。
-- [torch_backend.py](src/qwen_asr_streamkit/backends/torch_backend.py) 使用 Transformers 原生模型。[mlx_backend.py](src/qwen_asr_streamkit/backends/mlx_backend.py) 使用 MLX-LM 的 Qwen3 解码器，[mlx_audio.py](src/qwen_asr_streamkit/backends/mlx_audio.py) 实现音频塔和投影层。两条路径读取同一份 safetensors。
+- [stream.py](src/voxstreamkit/stream.py) 管理 PCM 缓冲、可修订文本和分段。
+- [encoder.py](src/voxstreamkit/encoder.py) 管理 Mel、卷积与分块注意力缓存。[handoff.py](src/voxstreamkit/handoff.py) 将语音窗口边界映射到可保留的文本前缀。[rescore.py](src/voxstreamkit/rescore.py) 管理 top-k 概率、热词和末端备选路径。
+- [decoding.py](src/voxstreamkit/decoding.py) 定义 `Backend` 协议与统一的解码和缓存裁剪逻辑。新后端提供 `prompt`、`decode`、`new_cache`、`encode_audio`、`forward` 和 `crop` 后就能直接传给 `Stream`。进阶接口见 `IncrementalBackend`。
+- [torch_backend.py](src/voxstreamkit/backends/torch_backend.py) 使用 Transformers 原生模型。[mlx_backend.py](src/voxstreamkit/backends/mlx_backend.py) 使用 MLX-LM 的 Qwen3 解码器，[mlx_audio.py](src/voxstreamkit/backends/mlx_audio.py) 实现音频塔和投影层。两条路径读取同一份 safetensors。
 
 ## 验证
 
@@ -298,8 +298,8 @@ if event.stats is not None:
 可用随仓库提供的普通话样本执行真实权重集成测试。只列出本机已安装、可用的设备。测试会逐个加载模型。
 
 ~~~bash
-QWEN_ASR_STREAMKIT_TEST_DEVICES=cpu,mps,mlx QWEN_ASR_STREAMKIT_TEST_WAV=examples/fleurs-cmn.wav \
+VOXSTREAMKIT_TEST_DEVICES=cpu,mps,mlx VOXSTREAMKIT_TEST_WAV=examples/fleurs-cmn.wav \
   HF_HUB_OFFLINE=1 .venv/bin/pytest -q
 ~~~
 
-可通过 `QWEN_ASR_STREAMKIT_EXPECTED` 传入自己录音的预期全文，检查逐字转写结果。语音模型输出可能因后端和精度变化。
+可通过 `VOXSTREAMKIT_EXPECTED` 传入自己录音的预期全文，检查逐字转写结果。语音模型输出可能因后端和精度变化。

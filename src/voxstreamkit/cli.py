@@ -18,7 +18,8 @@ from .stream import SAMPLE_RATE, Event, Stream, StreamConfig
 
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Local streaming ASR with Qwen3-ASR-0.6B-hf (mono 16 kHz PCM16)",
+        prog="voxstreamkit",
+        description="VoxStreamKit local streaming speech recognition (mono 16 kHz PCM16)",
         epilog="See 'serve --help' for the API or 'pack-mlx --help' for MLX INT8 export.",
     )
     source = p.add_mutually_exclusive_group(required=True)
@@ -26,7 +27,7 @@ def parser() -> argparse.ArgumentParser:
     source.add_argument("--mic", action="store_true", help="listen to the default microphone")
     p.add_argument(
         "--model",
-        default=os.getenv("QWEN_ASR_STREAMKIT_MODEL") or "models/Qwen3-ASR-0.6B-hf",
+        default=os.getenv("VOXSTREAMKIT_MODEL") or "models/Qwen3-ASR-0.6B-hf",
     )
     p.add_argument("--backend", choices=["auto", "torch", "mlx"], default="auto")
     p.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
@@ -248,11 +249,11 @@ def main() -> None:
         from .backends.mlx_pack import export
 
         p = argparse.ArgumentParser(
-            prog="qwen-asr-streamkit pack-mlx",
+            prog="voxstreamkit pack-mlx",
             description="Export standalone MLX INT8 weights in inference order.",
         )
         p.add_argument(
-            "--model", default=os.getenv("QWEN_ASR_STREAMKIT_MODEL", "models/Qwen3-ASR-0.6B-hf")
+            "--model", default=os.getenv("VOXSTREAMKIT_MODEL", "models/Qwen3-ASR-0.6B-hf")
         )
         p.add_argument("--output", required=True, help="New model directory")
         args = p.parse_args(sys.argv[2:])
@@ -266,7 +267,7 @@ def main() -> None:
         try:
             from .server import main as serve
         except ModuleNotFoundError as exc:
-            raise SystemExit("Install qwen-asr-streamkit[api] to run the server") from exc
+            raise SystemExit("Install voxstreamkit[api] to run the server") from exc
         serve(sys.argv[2:])
         return
     p = parser()

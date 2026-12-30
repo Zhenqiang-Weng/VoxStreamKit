@@ -66,7 +66,7 @@ def load_backend(
         if device != "auto":
             raise ValueError("MLX uses the Apple GPU. --device selects a PyTorch device.")
         if not apple or find_spec("mlx_lm") is None:
-            raise RuntimeError("MLX needs Apple Silicon and the qwen-asr-streamkit[mlx] extra")
+            raise RuntimeError("MLX needs Apple Silicon and the voxstreamkit[mlx] extra")
         import mlx.core as mx
 
         if mlx_cache_mib is not None:
@@ -100,7 +100,7 @@ def load_backend(
         if mlx_bits is not None:
             raise ValueError("--mlx-bits requires the MLX backend")
         if find_spec("torch") is None or find_spec("transformers") is None:
-            raise RuntimeError("Install qwen-asr-streamkit[torch] to use the torch backend")
+            raise RuntimeError("Install voxstreamkit[torch] to use the torch backend")
         from .torch_backend import TorchBackend
 
         return TorchBackend(path, language, context, device)

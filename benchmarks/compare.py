@@ -11,8 +11,8 @@ from time import perf_counter
 
 import numpy as np
 
-from qwen_asr_streamkit import Stream, StreamConfig, load_backend
-from qwen_asr_streamkit.inputs import wav_packets
+from voxstreamkit import Stream, StreamConfig, load_backend
+from voxstreamkit.inputs import wav_packets
 
 ROOT = Path(__file__).parent
 PROFILES = {

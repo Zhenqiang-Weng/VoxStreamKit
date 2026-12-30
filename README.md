@@ -1,24 +1,26 @@
-# Qwen ASR StreamKit
+# VoxStreamKit
 
-**专为 Apple M4 设计的本地流式语音识别。** StreamKit 基于通义千问 **Qwen3-ASR-0.6B** 的 Transformers 原生权重 [`Qwen/Qwen3-ASR-0.6B-hf`](https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf)，无需重新训练或微调。
+**专为 Apple M4 设计的本地实时语音工具包。** 用麦克风、音频文件或 WebSocket 输入语音，网页并排显示原文和译文。识别每 **200 ms** 更新预览，每 **1 秒** 确认一次。切换目标语言时先翻译最新句，再补齐历史字幕。
 
-在 M4 上，StreamKit 通过 MLX 运行，可启用专用 Metal 算子和 INT8 分块权重。演示每 **200 ms** 更新一次预览，每 **1 秒** 检查哪些文字可以确认。其他平台可切换到 PyTorch 后端。
+M4 上可以启用 Metal 算子和量化权重。语音识别也支持 PyTorch，可在 CPU、MPS 和 CUDA 上运行。当前提供语音识别和文本翻译，语音合成（TTS）在规划中。
 
-Designed for Apple M4, StreamKit runs **Qwen3-ASR-0.6B** (`Qwen/Qwen3-ASR-0.6B-hf`) locally with MLX and optional M4-specific Metal kernels. It also supports PyTorch on CPU, MPS and CUDA. No fine-tuning required.
+VoxStreamKit provides local streaming speech recognition and live translation on Apple M4. The ASR backend also runs on CPU, MPS and CUDA through PyTorch.
 
-[下载有声演示 · MP4 · 2 分 51 秒](https://github.com/Zhenqiang-Weng/qwen-asr-streamkit/releases/download/v0.1.0/qwen-asr-streamkit-m4-zh.mp4) · [使用指南](GUIDE.md) · [延迟和字错率](benchmarks/PREVIEW200.md) · [缓存实验](benchmarks/README.md)
+[下载有声演示 · MP4 · 2 分 51 秒](https://github.com/Zhenqiang-Weng/VoxStreamKit/releases/download/v0.1.0/qwen-asr-streamkit-m4-zh.mp4) · [使用指南](GUIDE.md) · [延迟和字错率](benchmarks/PREVIEW200.md) · [缓存实验](benchmarks/README.md)
 
-[![M4 原速实测，白色为已确认文字，绿色为预览，蓝色为换窗保留的音频](examples/preview.gif)](https://github.com/Zhenqiang-Weng/qwen-asr-streamkit/releases/download/v0.1.0/qwen-asr-streamkit-m4-zh.mp4)
+[![M4 原速实测，白色为已确认文字，绿色为预览，蓝色为换窗保留的音频](examples/preview.gif)](https://github.com/Zhenqiang-Weng/VoxStreamKit/releases/download/v0.1.0/qwen-asr-streamkit-m4-zh.mp4)
 
 动图和视频来自同一次原速回放，字幕按实测返回时间更新。白色是已确认文字，绿色是可修改预览。第 24 秒首次换窗，蓝色波形是保留的 8 秒音频。音频选自 [Google FLEURS 普通话测试集](MEDIA.md)，使用 CC BY 4.0 许可。
 
 ## 快速试跑
 
+从 v0.7.0 起，安装包、命令行和 Python 导入名统一为 `voxstreamkit`，本地识别权重可通过 `VOXSTREAMKIT_MODEL` 指定。已有的 WebSocket 和 HTTP 语音识别接口保持不变。[下载最新安装包](https://github.com/Zhenqiang-Weng/VoxStreamKit/releases/latest)
+
 需要 Python 3.11 以上，推荐用 Python 3.12 和 [uv](https://docs.astral.sh/uv/)。在项目根目录选择一套后端。
 
 ~~~bash
-git clone https://github.com/Zhenqiang-Weng/qwen-asr-streamkit.git
-cd qwen-asr-streamkit
+git clone https://github.com/Zhenqiang-Weng/VoxStreamKit.git voxstreamkit
+cd voxstreamkit
 
 # Apple Silicon
 uv sync --locked --python 3.12 --extra mlx --extra mic
@@ -27,7 +29,7 @@ uv sync --locked --python 3.12 --extra mlx --extra mic
 # uv sync --locked --python 3.12 --extra torch --extra mic
 ~~~
 
-首次下载 [Qwen3-ASR-0.6B-hf](https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf) 原生权重，约 1.6 GB。后续推理只读本地文件。已有权重可以直接用 `--model` 指定目录。
+语音识别基于 [Qwen3-ASR-0.6B-hf](https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf) 原生权重，无需微调。首次下载约 1.6 GB，后续推理只读本地文件。已有权重可以直接用 `--model` 指定目录。
 
 ~~~bash
 .venv/bin/hf download Qwen/Qwen3-ASR-0.6B-hf \
@@ -36,10 +38,10 @@ uv sync --locked --python 3.12 --extra mlx --extra mic
   --local-dir models/Qwen3-ASR-0.6B-hf
 
 # 随附的 10.38 秒普通话样本
-.venv/bin/qwen-asr-streamkit examples/fleurs-cmn.wav
+.venv/bin/voxstreamkit examples/fleurs-cmn.wav
 
 # M4 上使用演示配置，按 Ctrl+C 收尾
-.venv/bin/qwen-asr-streamkit --mic --backend mlx --mlx-bits 8 \
+.venv/bin/voxstreamkit --mic --backend mlx --mlx-bits 8 \
   --chunk-ms 200 --window-chunks 20 --commit-ms 1000 \
   --segment-ms 24000 --overlap-ms 8000 --json
 ~~~
@@ -48,13 +50,15 @@ PyTorch 用户将 `--backend mlx --mlx-bits 8` 换成 `--backend torch --device 
 
 ## 多路实时 API
 
-用下方命令启动服务后，打开 [StreamKit 网页演示](http://127.0.0.1:8000/)。点「播放示例」可直接体验随附的普通话样本，也可以使用麦克风或拖入音频文件。深色文字已确认，紫色文字会继续修订。点击「逐轮明细」查看实际耗时并导出 CSV。[网页使用和计时口径](API.md#网页演示)
+用下方命令启动服务后，打开 [VoxStreamKit 网页演示](http://127.0.0.1:8000/)。点「播放示例」可直接体验随附的普通话样本，也可以使用麦克风或拖入音频文件。深色文字已确认，紫色文字会继续修订。点击「逐轮明细」查看实际耗时并导出 CSV。[网页使用和计时口径](API.md#网页演示)
+
+从 v0.7.0 起，在 Apple Silicon 上可用 `--translation-model` 启用[本地双语字幕](API.md#本地双语字幕)。网页并排显示原文和译文，录音中也能切换目标语言。切换时最新句优先，回到用过的语言会复用本次会话里已译完的句子。翻译需要独立权重。M4 用户可加 `--m4-translation` 加速暂译。[查看三分钟语言切换实测](benchmarks/TRANSLATION.md)
 
 麦克风或实时 PCM 用 WebSocket 边发送边接收字幕。已有 WAV 文件可用 HTTP 上传，设置 `stream=true` 后会逐轮返回 SSE 事件。模型常驻服务端，多个连接共享动态批处理，每路单独维护音频、已确认文字和 KV 缓存。
 
 ~~~bash
 uv sync --locked --extra mlx --extra api
-.venv/bin/qwen-asr-streamkit serve --backend mlx
+.venv/bin/voxstreamkit serve --backend mlx
 
 # 另开终端，通过 WebSocket 原速发送示例音频
 .venv/bin/python examples/stream_client.py
@@ -64,10 +68,10 @@ uv sync --locked --extra mlx --extra api
 curl -N -F stream=true -F file=@examples/fleurs-cmn.wav http://127.0.0.1:8000/v1/audio/transcriptions
 ~~~
 
-在自己的应用里，可将异步 PCM 字节流直接交给 [Python 客户端](src/qwen_asr_streamkit/client.py)。只需在调用端安装 `client` 依赖，无需模型权重。[完整示例和事件说明](API.md#python-实时客户端)
+在自己的应用里，可将异步 PCM 字节流直接交给 [Python 客户端](src/voxstreamkit/client.py)。只需在调用端安装 `client` 依赖，无需模型权重。[完整示例和事件说明](API.md#python-实时客户端)
 
 ~~~python
-from qwen_asr_streamkit.client import stream_pcm
+from voxstreamkit.client import stream_pcm
 
 async def captions(packets):
     async for event in stream_pcm(packets):
@@ -97,8 +101,8 @@ v0.6.0 新增可选的 `--m4-ring`，让活动窗口与预建窗口共享环形 
 
 ~~~python
 from pathlib import Path
-from qwen_asr_streamkit import Stream, StreamConfig, load_backend
-from qwen_asr_streamkit.inputs import wav_packets
+from voxstreamkit import Stream, StreamConfig, load_backend
+from voxstreamkit.inputs import wav_packets
 
 model = load_backend("models/Qwen3-ASR-0.6B-hf", backend="auto")
 config = StreamConfig(
@@ -138,7 +142,7 @@ for event in stream.finish():
 
 ## 工作原理与限制
 
-[Qwen3-ASR 官方实现](https://github.com/QwenLM/Qwen3-ASR#streaming-inference)提供基于 vLLM 的流式推理。StreamKit 直接加载上述权重，在 MLX 和 PyTorch 上自行管理[音频分块、KV 缓存和文本确认](GUIDE.md#新音频怎样插进解码上下文)，不依赖 vLLM。
+[Qwen3-ASR 官方实现](https://github.com/QwenLM/Qwen3-ASR#streaming-inference)提供基于 vLLM 的流式推理。VoxStreamKit 直接加载上述权重，在 MLX 和 PyTorch 上自行管理[音频分块、KV 缓存和文本确认](GUIDE.md#新音频怎样插进解码上下文)，不依赖 vLLM。
 
 - 复用已固化音频的语言模型 KV，当前编码窗口按需重算。新音频放在已确认文字之前，默认重放文字前缀。
 - 滑窗交接时保留重叠音频投影，用已确认文字重建上下文。默认按临时字数估计文本切点，可用 `--text-alignment attention` 结合音频注意力修正。详见[换窗对齐实测](benchmarks/ALIGNMENT.md)。近似文本 KV、按注意力选择重叠长度和热词重打分可单独开启，可能改变识别结果。

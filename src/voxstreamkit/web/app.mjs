@@ -1,6 +1,7 @@
 import {Results, RATE} from "./session.mjs";
 import {upload, live} from "./audio.mjs";
 import {signal, plot} from "./visuals.mjs";
+import {LiveTranslation} from "./translation.mjs";
 
 const $ = id => document.getElementById(id);
 const wave = signal($("wave"));
@@ -19,11 +20,61 @@ function notify(text) {
   toastTimer = setTimeout(() => show("toast", false), 2400);
 }
 
+const translation = new LiveTranslation(({text, pending, failed, waiting, draft, elapsed, history = 0}) => {
+  const output = $("translation");
+  const follow = output.scrollHeight - output.clientHeight - output.scrollTop < 40;
+  const previousHeight = output.scrollHeight;
+  const prepended = output.textContent && text.endsWith(output.textContent);
+  show("translation", !!text);
+  show("translationEmpty", !text);
+  if (output.textContent !== text) value("translation", text);
+  if (follow) output.scrollTop = output.scrollHeight;
+  else if (prepended) output.scrollTop += output.scrollHeight - previousHeight;
+  value("translationHint", failed ? "翻译暂时不可用，原文仍会更新" :
+    pending ? "正在翻译已确认的原文…" : "原文确认后，译文会在这里更新");
+  value("translationStatus", pending ? "翻译中" : failed ? "翻译失败" : waiting ? "等待下文" :
+    draft ? "暂译" : history ? "当前句已译" : text ? "已同步" : "等待确认");
+  value("historyPending", history ? `历史待补 ${history} 段` : "");
+  show("historyPending", !!history);
+  $("translationStatus").title = draft ? "未完句的译文会随原文补充而更新" : "";
+  $("translationStatus").dataset.state = failed ? "failed" : pending ? "pending" : text ? "ready" : "";
+  value("translationTime", elapsed == null ? "" : "本次翻译 " + Math.round(elapsed) + " ms");
+  show("retryTranslation", !!failed);
+  $("copyTranslation").disabled = $("downloadTranslation").disabled = !text || !!history || !!failed;
+});
+
+function switchLanguage() {
+  const target = $("target").value;
+  document.querySelector("main").classList.toggle("bilingual", !!target);
+  show("translationPanel", !!target);
+  value("resultTitle", target ? "原文" : "转写结果");
+  value("targetName", health?.translation_targets?.[target] ?? "");
+  $("translation").lang = target;
+  $("translation").scrollTop = $("translation").scrollHeight;
+  translation.switchTarget(target, data.confirmed, !active);
+}
+
+function setLanguages(targets = {}) {
+  const select = $("target");
+  const key = JSON.stringify(targets);
+  if (select.dataset.languages === key) return;
+  const previous = select.value;
+  const codes = Object.keys(targets);
+  select.dataset.languages = key;
+  select.replaceChildren(new Option("仅原文", ""));
+  for (const code of codes) select.add(new Option("译为" + targets[code], code));
+  select.value = codes.includes(previous) ? previous : (targets.zh ? "zh" : codes[0] ?? "");
+  show("language", !!codes.length);
+  switchLanguage();
+}
+
 async function checkService() {
   try {
     const response = await fetch("./health", {signal:AbortSignal.timeout(4500), cache:"no-store"});
     if (!response.ok) throw new Error("offline");
     health = await response.json();
+    translation.useDrafts = !!health.m4_translation;
+    setLanguages(health.translation_targets);
     const engine = health.backend.split("+")[0].split("/").join(" · ").toUpperCase();
     value("backend", engine);
     value("cadence", "预览 " + health.chunk_ms + " ms　 确认 " + health.commit_ms + " ms");
@@ -79,6 +130,7 @@ function render() {
 
 function clear() {
   data = new Results("mic");
+  translation.reset();
   value("error", "");
   show("error", false);
   value("source", "");
@@ -129,6 +181,7 @@ async function start(mode, file) {
       results.update(event, performance.now());
       if (results.uploaded) timer(results.duration);
       if (event.type !== "ready") render();
+      translation.update(results.confirmed, event.type === "done");
     },
     cancel() {
       controller.abort();
@@ -136,6 +189,7 @@ async function start(mode, file) {
     },
   };
   data = results;
+  translation.reset();
   active = job;
   page = 0;
   value("error", "");
@@ -199,7 +253,7 @@ $("prev").onclick = () => { page--; historyPage(); };
 $("next").onclick = () => { page++; historyPage(); };
 $("csv").onclick = () => {
   const names = ["轮次","音频位置_ms","阶段","计算耗时_ms", $("lagTitle").textContent + "_ms"];
-  save("streamkit-rounds.csv", "\uFEFF" + [names,...data.rounds.map(columns)].map(r => r.join(",")).join("\r\n"));
+  save("voxstreamkit-rounds.csv", "\uFEFF" + [names,...data.rounds.map(columns)].map(r => r.join(",")).join("\r\n"));
 };
 $("explain").onclick = () => $("timing").showModal();
 $("settings").onclick = async () => {
@@ -224,13 +278,18 @@ for (const dialog of document.querySelectorAll("dialog")) {
         e.clientY < rect.top || e.clientY > rect.bottom)) dialog.close();
   });
 }
-$("copy").onclick = async () => {
+async function copy(text, success) {
   try {
-    await navigator.clipboard.writeText(data.confirmed);
-    notify("已复制确认文字");
+    await navigator.clipboard.writeText(text);
+    notify(success);
   } catch { notify("无法访问剪贴板，请手动选择文字复制"); }
-};
-$("download").onclick = () => save("streamkit-transcript.txt", data.confirmed);
+}
+$("target").onchange = switchLanguage;
+$("retryTranslation").onclick = () => translation.run();
+$("copy").onclick = () => copy(data.confirmed, "已复制确认文字");
+$("copyTranslation").onclick = () => copy(translation.text, "已复制译文");
+$("downloadTranslation").onclick = () => save("voxstreamkit-" + translation.target + ".txt", translation.text);
+$("download").onclick = () => save("voxstreamkit-transcript.txt", data.confirmed);
 $("clear").onclick = clear;
 $("record").onclick = () => start("mic");
 $("stop").onclick = () => active?.stop?.();

@@ -7,8 +7,8 @@ import struct
 import numpy as np
 import pytest
 
-from qwen_asr_streamkit import load_backend
-from qwen_asr_streamkit.backends import mlx_pack as pack
+from voxstreamkit import load_backend
+from voxstreamkit.backends import mlx_pack as pack
 
 
 def config():
@@ -77,7 +77,7 @@ def test_invalid_pack_never_overwrites_existing_output(tmp_path):
 
 
 def test_export_failure_does_not_publish_partial_directory(tmp_path, monkeypatch):
-    from qwen_asr_streamkit import backends
+    from voxstreamkit import backends
 
     src, dst = tmp_path / "hf", tmp_path / "out"
     src.mkdir()
@@ -108,7 +108,7 @@ def test_packed_precision_is_explicit_and_cannot_shadow_hf(tmp_path):
 
 
 @pytest.mark.skipif(
-    "mlx-m4" not in os.getenv("QWEN_ASR_STREAMKIT_TEST_DEVICES", "").split(","),
+    "mlx-m4" not in os.getenv("VOXSTREAMKIT_TEST_DEVICES", "").split(","),
     reason="Requires the opt-in Apple GPU test runtime",
 )
 def test_mlx_reads_split_and_combined_views(tmp_path):

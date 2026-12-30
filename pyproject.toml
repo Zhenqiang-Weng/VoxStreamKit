@@ -3,13 +3,13 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "qwen-asr-streamkit"
-version = "0.6.0"
-description = "Local streaming speech recognition with Qwen3-ASR-0.6B-hf on MLX and PyTorch"
+name = "voxstreamkit"
+version = "0.7.0"
+description = "Local streaming speech recognition and translation for Apple Silicon and cross-platform ASR"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-authors = [{name = "Qwen ASR StreamKit contributors"}]
-keywords = ["asr", "streaming", "qwen3-asr", "mlx", "pytorch"]
+authors = [{name = "VoxStreamKit contributors"}]
+keywords = ["speech", "streaming", "asr", "translation", "mlx", "pytorch"]
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.26,<3", "tokenizers>=0.22,<0.24"]
@@ -31,21 +31,21 @@ api = [
 dev = ["pytest>=8,<10", "ruff>=0.11", "httpx>=0.27,<1"]
 
 [project.scripts]
-qwen-asr-streamkit = "qwen_asr_streamkit.cli:main"
+voxstreamkit = "voxstreamkit.cli:main"
 
 [project.urls]
-Repository = "https://github.com/Zhenqiang-Weng/qwen-asr-streamkit"
-Issues = "https://github.com/Zhenqiang-Weng/qwen-asr-streamkit/issues"
+Repository = "https://github.com/Zhenqiang-Weng/VoxStreamKit"
+Issues = "https://github.com/Zhenqiang-Weng/VoxStreamKit/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["qwen_asr_streamkit", "qwen_asr_streamkit.*"]
+include = ["voxstreamkit", "voxstreamkit.*"]
 
 [tool.setuptools.package-data]
-qwen_asr_streamkit = ["web/*.html", "web/*.css", "web/*.js", "web/*.mjs"]
+voxstreamkit = ["web/*.html", "web/*.css", "web/*.js", "web/*.mjs"]
 
 [tool.setuptools.data-files]
-"share/qwen-asr-streamkit" = ["examples/fleurs-cmn.wav", "MEDIA.md"]
+"share/voxstreamkit" = ["examples/fleurs-cmn.wav", "MEDIA.md"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "."]

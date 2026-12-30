@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import numpy as np
 
-from qwen_asr_streamkit.decoding import Decoder
+from voxstreamkit.decoding import Decoder
 
 
 def probe(model, audio, path, refresh=8):

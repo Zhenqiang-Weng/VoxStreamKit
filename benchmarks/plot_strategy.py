@@ -16,7 +16,7 @@ ROOT = Path(__file__).parent / "results" / "realtime" / "strategy"
 NAVY, GRAY, GRID = "#142E42", "#465F72", "#DDE7EC"
 SERIES = {
     "official2000": ("官方策略复现    2 秒更新", "#C1501B"),
-    "stream200": ("StreamKit    200 ms 预览 / 1 秒确认", "#007E71"),
+    "stream200": ("VoxStreamKit    200 ms 预览 / 1 秒确认", "#007E71"),
 }
 
 

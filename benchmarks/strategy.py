@@ -14,7 +14,7 @@ from time import perf_counter
 
 import numpy as np
 
-from qwen_asr_streamkit import Stream, StreamConfig, load_backend
+from voxstreamkit import Stream, StreamConfig, load_backend
 
 if __package__:
     from .realtime import DATA, audio, play

@@ -1,6 +1,6 @@
 import pytest
 
-from qwen_asr_streamkit.numbers_zh import format_numbers
+from voxstreamkit.numbers_zh import format_numbers
 
 
 @pytest.mark.parametrize(

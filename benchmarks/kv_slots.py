@@ -31,8 +31,8 @@ def compare_slots(model_dir):
     from copy import copy
     from dataclasses import replace
 
-    from qwen_asr_streamkit import Stream, load_backend
-    from qwen_asr_streamkit.server import DEFAULT_CONFIG
+    from voxstreamkit import Stream, load_backend
+    from voxstreamkit.server import DEFAULT_CONFIG
 
     reference = load_backend(
         model_dir, backend="mlx", mlx_bits=8, mlx_cache_mib=128, m4_compact=True
@@ -92,8 +92,8 @@ def replay(model_dir, *, ring=False):
     """Check all 28 layers after real greedy forwards, without adding GPU fences."""
     from dataclasses import replace
 
-    from qwen_asr_streamkit import Stream, load_backend
-    from qwen_asr_streamkit.server import DEFAULT_CONFIG
+    from voxstreamkit import Stream, load_backend
+    from voxstreamkit.server import DEFAULT_CONFIG
 
     model = load_backend(
         model_dir,
@@ -210,7 +210,7 @@ def probe(factory, repetitions, *, recycle, fence):
 def main():
     from mlx_lm.models.cache import KVCache
 
-    from qwen_asr_streamkit.backends.mlx_backend import _WindowKV
+    from voxstreamkit.backends.mlx_backend import _WindowKV
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path)

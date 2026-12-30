@@ -6,8 +6,8 @@ from benchmarks.compare import accuracy, occurrences, summarize
 from benchmarks.prepare_bilibili import manuscript
 from benchmarks.score_manuscript import spoken
 from benchmarks.score_pauses import pauses
-from qwen_asr_streamkit.rescore import Revision
-from qwen_asr_streamkit.stream import Event, Stats
+from voxstreamkit.rescore import Revision
+from voxstreamkit.stream import Event, Stats
 
 
 def test_unlabeled_audio_has_no_cer_and_no_reference_terms():
@@ -105,7 +105,7 @@ def test_commit_scoring_checks_the_run_and_ignores_previews(tmp_path):
     import pytest
 
     from benchmarks.score_commit import evaluate, read
-    from qwen_asr_streamkit import StreamConfig
+    from voxstreamkit import StreamConfig
 
     base = StreamConfig(chunk_ms=500, window_chunks=8, segment_ms=24000, overlap_ms=8000)
 

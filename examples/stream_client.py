@@ -8,9 +8,9 @@ from pathlib import Path
 from threading import Event
 from time import perf_counter
 
-from qwen_asr_streamkit.client import DEFAULT_URL, stream_pcm
-from qwen_asr_streamkit.inputs import mic_packets, wav_packets
-from qwen_asr_streamkit.stream import SAMPLE_RATE
+from voxstreamkit.client import DEFAULT_URL, stream_pcm
+from voxstreamkit.inputs import mic_packets, wav_packets
+from voxstreamkit.stream import SAMPLE_RATE
 
 
 async def playback(filename):

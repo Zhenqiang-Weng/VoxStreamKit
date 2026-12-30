@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 pytestmark = pytest.mark.skipif(
-    "mlx-ring" not in os.getenv("QWEN_ASR_STREAMKIT_TEST_DEVICES", "").split(","),
+    "mlx-ring" not in os.getenv("VOXSTREAMKIT_TEST_DEVICES", "").split(","),
     reason="Requires the opt-in M4 Metal runtime",
 )
 
@@ -26,7 +26,7 @@ pytestmark = pytest.mark.skipif(
 def test_blocked_matches_explicit_gqa(origin, old, front, gap, tail):
     import mlx.core as mx
 
-    from qwen_asr_streamkit.backends.mlx_ring import RingAttention, RingKV
+    from voxstreamkit.backends.mlx_ring import RingAttention, RingKV
 
     mx.random.seed(42)
     layer = RingKV(origin=origin)
@@ -53,7 +53,7 @@ def test_blocked_matches_explicit_gqa(origin, old, front, gap, tail):
 def test_staged_ownership_survives_two_wraps_and_crop():
     import mlx.core as mx
 
-    from qwen_asr_streamkit.backends.mlx_ring import RingCache, RingKV
+    from voxstreamkit.backends.mlx_ring import RingCache, RingKV
 
     def append(c, n, value):
         x = mx.full((1, 8, n, 128), value, mx.float16)
@@ -80,7 +80,7 @@ def test_staged_ownership_survives_two_wraps_and_crop():
 
 
 def test_storage_partitions_require_aligned_matrix_reads():
-    from qwen_asr_streamkit.backends.mlx_ring import RingKV
+    from voxstreamkit.backends.mlx_ring import RingKV
 
     with pytest.raises(ValueError, match="aligned"):
         RingKV(origin=543)
@@ -92,7 +92,7 @@ def test_storage_partitions_require_aligned_matrix_reads():
 def test_ring_detaches_before_any_write_crosses_a_live_partition(overflow):
     import mlx.core as mx
 
-    from qwen_asr_streamkit.backends.mlx_ring import RingCache, RingKV
+    from voxstreamkit.backends.mlx_ring import RingCache, RingKV
 
     x = mx.ones((1, 8, 400, 128), mx.float16)
     old = RingCache([RingKV(origin=416)])
@@ -116,7 +116,7 @@ def test_ring_detaches_before_any_write_crosses_a_live_partition(overflow):
 def test_ring_unprepared_reset_realigns_partially_consumed_probe():
     import mlx.core as mx
 
-    from qwen_asr_streamkit.backends.mlx_ring import RingCache, RingKV
+    from voxstreamkit.backends.mlx_ring import RingCache, RingKV
 
     x = mx.ones((1, 8, 550, 128), mx.float16)
     layers = RingCache([RingKV(), RingKV()])
@@ -133,8 +133,8 @@ def test_ring_unprepared_reset_realigns_partially_consumed_probe():
 def test_snapshot_across_ring_tail_survives_speculative_overwrite():
     import mlx.core as mx
 
-    from qwen_asr_streamkit.backends.mlx_backend import MLXBackend
-    from qwen_asr_streamkit.backends.mlx_ring import RingCache, RingKV
+    from voxstreamkit.backends.mlx_backend import MLXBackend
+    from voxstreamkit.backends.mlx_ring import RingCache, RingKV
 
     layer = RingKV(origin=416)
     cache = RingCache([layer])

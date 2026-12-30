@@ -5,7 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from qwen_asr_streamkit import load_backend
+from voxstreamkit import load_backend
 
 if __package__:
     from .realtime import audio, play

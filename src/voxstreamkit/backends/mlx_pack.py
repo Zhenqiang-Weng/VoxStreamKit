@@ -145,7 +145,7 @@ def read(path):
     with path.open("rb") as src:
         data, metadata = mx.load(src, format="safetensors", stream=mx.cpu, return_metadata=True)
         if metadata != META:
-            raise ValueError("Unsupported StreamKit INT8 layout; re-export from the HF weights")
+            raise ValueError("Unsupported VoxStreamKit INT8 layout; re-export from the HF weights")
         mx.eval(data)
     return data, perf_counter() - start
 

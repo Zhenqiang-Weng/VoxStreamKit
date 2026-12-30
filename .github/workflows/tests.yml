@@ -26,5 +26,5 @@ jobs:
       - name: Test browser audio and streaming logic
         if: matrix.python == '3.12'
         run: node --test tests/web.test.mjs
-      - run: .venv/bin/qwen-asr-streamkit --help
-      - run: .venv/bin/qwen-asr-streamkit serve --help
+      - run: .venv/bin/voxstreamkit --help
+      - run: .venv/bin/voxstreamkit serve --help

@@ -1,6 +1,6 @@
 # M4 上的 MLX INT8 权重预处理与启动时间
 
-[导出与加载](../GUIDE.md#mlx-int8-预处理) · [权重布局](../src/qwen_asr_streamkit/backends/mlx_pack.py) · [实测脚本](mlx_load.py) · [15 份进程记录](results/mlx-load)
+[导出与加载](../GUIDE.md#mlx-int8-预处理) · [权重布局](../src/voxstreamkit/backends/mlx_pack.py) · [实测脚本](mlx_load.py) · [15 份进程记录](results/mlx-load)
 
 **经常重启 API 时，优先把导出的 INT8 目录放在内置盘。** 这台 M4 上，5 次新进程从调用 `load_backend` 到完成预热的中位数为 1.31 秒。外盘上的同一份模型受文件缓存影响较大，最慢一次仍需 29.51 秒。
 
@@ -43,7 +43,7 @@ INT8=models/Qwen3-ASR-0.6B-mlx-int8
 OUT=benchmarks/data/load-repeat
 
 # 已有预处理目录时跳过转换
-.venv/bin/qwen-asr-streamkit pack-mlx --model "$HF" --output "$INT8"
+.venv/bin/voxstreamkit pack-mlx --model "$HF" --output "$INT8"
 .venv/bin/python benchmarks/mlx_load.py "$HF" --out "$OUT/hf.json" --verify
 .venv/bin/python benchmarks/mlx_load.py "$INT8" --out "$OUT/int8.json" --verify
 ~~~

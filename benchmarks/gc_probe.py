@@ -24,7 +24,7 @@ def extract(folder, epoch):
 
 
 if __name__ == "__main__":
-    from qwen_asr_streamkit.cli import main
+    from voxstreamkit.cli import main
 
     def on_gc(phase, info):
         global start

@@ -4,9 +4,9 @@ from threading import Event, get_ident
 import numpy as np
 import pytest
 
-from qwen_asr_streamkit.batching import BusyError, DynamicBatcher
-from qwen_asr_streamkit.decoding import LMRequest, batch_predictions
-from qwen_asr_streamkit.stream import StreamConfig
+from voxstreamkit.batching import BusyError, DynamicBatcher
+from voxstreamkit.decoding import LMRequest, batch_predictions
+from voxstreamkit.stream import StreamConfig
 
 CONFIG = StreamConfig(chunk_ms=200, commit_ms=1000)
 
@@ -274,7 +274,7 @@ def test_close_during_background_prefill_does_not_share_cache_with_new_stream(ec
 
 @pytest.mark.parametrize("rollover", [False, True])
 def test_urgent_continuation_cannot_keep_skipping_new_streams(echo, rollover):
-    from qwen_asr_streamkit.batching import _Job
+    from voxstreamkit.batching import _Job
 
     async def run():
         async with DynamicBatcher(lambda: echo, CONFIG, wait_ms=0, warmup=False) as engine:
@@ -296,7 +296,7 @@ def test_urgent_continuation_cannot_keep_skipping_new_streams(echo, rollover):
 
 
 def test_latency_guard_includes_backlogged_input_in_urgent_batch(echo):
-    from qwen_asr_streamkit.batching import _Job
+    from voxstreamkit.batching import _Job
 
     async def run():
         async with DynamicBatcher(
@@ -339,7 +339,7 @@ def test_adaptive_decode_budget(
     incoming_rollover,
     priority,
 ):
-    import qwen_asr_streamkit.batching as batching
+    import voxstreamkit.batching as batching
 
     echo.m4_experimental = experimental
 
@@ -387,7 +387,7 @@ def test_adaptive_decode_budget(
 def test_ring_protects_short_decode_without_starving_prefill(
     echo, monkeypatch, heavy, age, wait, priority, confirm
 ):
-    import qwen_asr_streamkit.batching as batching
+    import voxstreamkit.batching as batching
 
     echo.m4_ring = True
 
@@ -428,7 +428,7 @@ def test_ring_protects_short_decode_without_starving_prefill(
 def test_only_a_near_rollover_can_reserve_the_last_idle_slot(
     echo, monkeypatch, mode, deadline, reserved
 ):
-    import qwen_asr_streamkit.batching as batching
+    import voxstreamkit.batching as batching
 
     echo.m4_experimental = True
 

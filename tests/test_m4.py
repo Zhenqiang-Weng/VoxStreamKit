@@ -4,8 +4,8 @@ import os
 
 import pytest
 
-from qwen_asr_streamkit import load_backend
-from qwen_asr_streamkit.cli import parser
+from voxstreamkit import load_backend
+from voxstreamkit.cli import parser
 
 
 def test_cli_keeps_m4_opt_in():
@@ -21,7 +21,7 @@ def test_cli_keeps_m4_opt_in():
 
 
 @pytest.mark.skipif(
-    "mlx-compact" not in os.getenv("QWEN_ASR_STREAMKIT_TEST_DEVICES", "").split(","),
+    "mlx-compact" not in os.getenv("VOXSTREAMKIT_TEST_DEVICES", "").split(","),
     reason="Requires the opt-in M4 Metal runtime",
 )
 def test_window_storage_recycles_lengths_but_never_truncates_a_long_prompt():
@@ -29,7 +29,7 @@ def test_window_storage_recycles_lengths_but_never_truncates_a_long_prompt():
 
     import mlx.core as mx
 
-    from qwen_asr_streamkit.backends.mlx_backend import MLXBackend
+    from voxstreamkit.backends.mlx_backend import MLXBackend
 
     model = MLXBackend.__new__(MLXBackend)
     model.compact = True
@@ -69,7 +69,7 @@ def test_m4_rejects_wrong_runtime_or_quantization_before_importing_mlx(tmp_path,
 
 
 @pytest.mark.skipif(
-    "mlx-compact" not in os.getenv("QWEN_ASR_STREAMKIT_TEST_DEVICES", "").split(","),
+    "mlx-compact" not in os.getenv("VOXSTREAMKIT_TEST_DEVICES", "").split(","),
     reason="Requires the opt-in M4 Metal runtime",
 )
 @pytest.mark.parametrize("k", [1024, 2048, 3072])
@@ -77,7 +77,7 @@ def test_compact_projections_share_interleaved_buffers_for_all_row_counts(k):
     import mlx.core as mx
     import mlx.nn as nn
 
-    from qwen_asr_streamkit.backends.mlx_tiles import CompactLinear, interleave
+    from voxstreamkit.backends.mlx_tiles import CompactLinear, interleave
 
     mx.random.seed(31)
     layer = nn.QuantizedLinear(k, 64, bias=False, group_size=64, bits=8)
@@ -103,14 +103,14 @@ def test_compact_projections_share_interleaved_buffers_for_all_row_counts(k):
 
 
 @pytest.mark.skipif(
-    "mlx-tiles" not in os.getenv("QWEN_ASR_STREAMKIT_TEST_DEVICES", "").split(","),
+    "mlx-tiles" not in os.getenv("VOXSTREAMKIT_TEST_DEVICES", "").split(","),
     reason="Requires the opt-in M4 Metal runtime",
 )
 def test_tiled_matmul_groups_tails_and_native_fallback():
     import mlx.core as mx
     import mlx.nn as nn
 
-    from qwen_asr_streamkit.backends.mlx_tiles import TiledLinear
+    from voxstreamkit.backends.mlx_tiles import TiledLinear
 
     mx.random.seed(13)
     k, n = 192, 48
@@ -140,7 +140,7 @@ def test_tiled_matmul_groups_tails_and_native_fallback():
 
 
 @pytest.mark.skipif(
-    "mlx-m4" not in os.getenv("QWEN_ASR_STREAMKIT_TEST_DEVICES", "").split(","),
+    "mlx-m4" not in os.getenv("VOXSTREAMKIT_TEST_DEVICES", "").split(","),
     reason="Requires the opt-in M4 Metal runtime",
 )
 def test_m4_rotary_insertion_on_identical_projection_rows():
@@ -148,8 +148,8 @@ def test_m4_rotary_insertion_on_identical_projection_rows():
 
     import mlx.core as mx
 
-    from qwen_asr_streamkit.backends.mlx_m4 import Layout, M4Fusion
-    from qwen_asr_streamkit.decoding import LMRequest, TextKV
+    from voxstreamkit.backends.mlx_m4 import Layout, M4Fusion
+    from voxstreamkit.decoding import LMRequest, TextKV
 
     mx.random.seed(85)
 
@@ -211,3 +211,46 @@ def test_m4_rotary_insertion_on_identical_projection_rows():
             vs.append(v[:, :, cut : span.stop])
     for actual, parts in zip(result, (qs, ks, vs), strict=True):
         assert mx.array_equal(actual, mx.concatenate(parts, axis=2)).item()
+
+
+@pytest.mark.skipif(
+    "mlx-translation" not in os.getenv("VOXSTREAMKIT_TEST_DEVICES", "").split(","),
+    reason="Requires the opt-in M4 translation runtime",
+)
+def test_translation_verifies_draft_and_rewinds_the_rejected_suffix():
+    import mlx.core as mx
+
+    from voxstreamkit.backends.mlx_translation import M4Translator
+
+    class Model:
+        layers = [None, None]
+
+        def __call__(self, prompt, cache):
+            assert prompt.tolist() == [[40, 41]]
+            for kv in cache:
+                kv.offset = prompt.size
+
+    decoder = M4Translator.__new__(M4Translator)
+    decoder.model = Model()
+    offsets = []
+    expected = list(range(1, 11))
+
+    def step(tokens, cache):
+        start = cache[0].offset - 2
+        offsets.append((start, tokens.size))
+        for kv in cache:
+            assert kv.offset == start + 2
+            kv.offset += tokens.size
+        return mx.array((expected + [0] * 10)[start : start + tokens.size])
+
+    decoder.step = step
+    prompt = [40, 41, 42]
+    # Guess 3 diverges. At the next single-token decode both layers must
+    # have dropped the four speculative positions 3..6 from their cache.
+    assert decoder.generate(prompt, [1, 2, 88, 89, 90, 91], {0}, lambda: False) == expected
+    assert offsets[:3] == [(0, 1), (1, 6), (3, 1)]
+    for draft in ([], [80, 2], expected, expected + [0, 9, 9, 9]):
+        assert decoder.generate(prompt, draft, {0}, lambda: False) == expected
+    assert decoder.generate(prompt, expected, {0}, lambda: True) is None
+    with pytest.raises(RuntimeError, match="budget"):
+        decoder.generate(prompt, expected, {0}, lambda: False, limit=4)

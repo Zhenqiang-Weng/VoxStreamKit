@@ -10,9 +10,9 @@ from time import perf_counter
 
 import numpy as np
 
-from qwen_asr_streamkit import Stream, load_backend
-from qwen_asr_streamkit.backends.mlx_pack import FILE
-from qwen_asr_streamkit.server import DEFAULT_CONFIG
+from voxstreamkit import Stream, load_backend
+from voxstreamkit.backends.mlx_pack import FILE
+from voxstreamkit.server import DEFAULT_CONFIG
 
 if __package__:
     from .realtime import audio
@@ -25,7 +25,7 @@ else:
 def verify(model):
     from mlx.utils import tree_flatten
 
-    from qwen_asr_streamkit.backends.mlx_m4 import M4Fusion
+    from voxstreamkit.backends.mlx_m4 import M4Fusion
 
     weights = {}
     for name, tensors in (

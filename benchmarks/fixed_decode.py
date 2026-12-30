@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from qwen_asr_streamkit import load_backend
+from voxstreamkit import load_backend
 
 from .kv_slots import storage
 

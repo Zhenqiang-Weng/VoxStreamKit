@@ -27,12 +27,13 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import __version__
 from .backends import load_backend, resolve_backend
 from .batching import BusyError, DynamicBatcher
 from .stream import SAMPLE_RATE, StreamConfig
+from .translation import translation_service
 
 LOG = logging.getLogger(__name__)
 DEFAULT_CONFIG = StreamConfig(
@@ -55,8 +56,8 @@ def _sample_path():
         example = package.parents[1] / "examples" / "fleurs-cmn.wav"
         if example.is_file():
             return example
-    for entry in distribution("qwen-asr-streamkit").files or ():
-        if entry.as_posix().endswith("share/qwen-asr-streamkit/fleurs-cmn.wav"):
+    for entry in distribution("voxstreamkit").files or ():
+        if entry.as_posix().endswith("share/voxstreamkit/fleurs-cmn.wav"):
             return entry.locate()
     raise HTTPException(404, "Sample unavailable")
 
@@ -67,6 +68,18 @@ class Transcription(BaseModel):
     elapsed_ms: float
     segments: int
     limit_hit: bool
+
+
+class TranslationRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=120)
+    target_language: str
+    draft: str = Field(default="", max_length=768)
+
+
+class Translation(BaseModel):
+    text: str
+    target_language: str
+    elapsed_ms: float
 
 
 def _read_audio(file, limit):
@@ -292,6 +305,8 @@ def _wired_memory(mib):
 def create_app(
     *,
     model_dir=None,
+    translation_model=None,
+    m4_translation=False,
     backend="auto",
     device="auto",
     language="zh",
@@ -313,7 +328,7 @@ def create_app(
     warmup=True,
     loader=None,
 ):
-    """ASGI factory. Model loading and all device work happen in the batcher's worker."""
+    """ASGI factory. The ASR worker and optional translation process own separate models."""
     if idle_timeout <= 0 or max_upload_mib <= 0:
         raise ValueError("Timeout and upload limit must be positive")
     limit = max_upload_mib * 1024**2
@@ -323,7 +338,7 @@ def create_app(
     def load():
         runtime = resolve_backend(backend, device)
         bits = 8 if runtime == "mlx" and mlx_bits is None else mlx_bits
-        path = model_dir or os.getenv("QWEN_ASR_STREAMKIT_MODEL") or "models/Qwen3-ASR-0.6B-hf"
+        path = model_dir or os.getenv("VOXSTREAMKIT_MODEL") or "models/Qwen3-ASR-0.6B-hf"
         return load_backend(
             path,
             backend=runtime,
@@ -341,21 +356,27 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app):
         with _wired_memory(mlx_wired_mib):
-            async with DynamicBatcher(
-                loader or load,
-                config,
-                max_batch_size=max_batch_size,
-                max_sessions=max_sessions,
-                wait_ms=batch_wait_ms,
-                warmup=warmup,
-                trace_latency=trace_latency,
-                latency_guard=latency_guard,
-            ) as engine:
+            async with (
+                DynamicBatcher(
+                    loader or load,
+                    config,
+                    max_batch_size=max_batch_size,
+                    max_sessions=max_sessions,
+                    wait_ms=batch_wait_ms,
+                    warmup=warmup,
+                    trace_latency=trace_latency,
+                    latency_guard=latency_guard,
+                ) as engine,
+                translation_service(
+                    translation_model, language, max_sessions, m4=m4_translation
+                ) as translator,
+            ):
                 app.state.engine = engine
+                app.state.translator = translator
                 yield
 
     app = FastAPI(
-        title="Qwen ASR StreamKit",
+        title="VoxStreamKit",
         version=__version__,
         lifespan=lifespan,
         description=(
@@ -370,7 +391,8 @@ def create_app(
             size = request.headers.get("content-length", "")
             if not size.isdecimal() or len(size) > 16:
                 return JSONResponse({"detail": "Content-Length required"}, status_code=411)
-            if int(size) > limit + 65536:
+            maximum = 4096 if request.url.path == "/v1/text/translations" else limit + 65536
+            if int(size) > maximum:
                 return JSONResponse({"detail": "Upload too large"}, status_code=413)
         return await call_next(request)
 
@@ -393,6 +415,7 @@ def create_app(
     @app.get("/health")
     async def health():
         engine = app.state.engine
+        translator = app.state.translator
         if engine.task.done():
             raise HTTPException(503, "Scheduler stopped")
         return dict(
@@ -407,8 +430,45 @@ def create_app(
             m4_ring_wrapped=getattr(engine.model, "ring_wrapped", 0),
             m4_ring_grows=getattr(engine.model, "ring_grows", 0),
             language=language,
+            translation_targets=translator.targets if translator else {},
+            m4_translation=bool(translator and translator.m4),
             **_format(config),
             **engine.metrics(),
+        )
+
+    @app.post("/v1/text/translations")
+    async def translate(request: TranslationRequest, http: Request) -> Translation:
+        """Translate one confirmed span. Available targets are advertised by /health."""
+        translator = app.state.translator
+        if translator is None:
+            raise HTTPException(503, "Translation disabled")
+        target = request.target_language
+        if target not in translator.targets:
+            raise HTTPException(422, "Unsupported target language")
+        text = request.text.strip()
+        if not text or "<｜" in text:
+            raise HTTPException(422, "Expected plain text")
+
+        async def disconnect():
+            # The request body has already been parsed. Stop the old decode when
+            # a browser aborts its fetch during a language change or reset.
+            while (await http.receive())["type"] != "http.disconnect":
+                pass
+
+        start = perf_counter()
+        try:
+            result = await translator.translate(text, target, request.draft, disconnect)
+        except BusyError as exc:
+            raise HTTPException(503, str(exc), headers={"Retry-After": "1"}) from exc
+        except Exception as exc:
+            LOG.exception("Translation failed")
+            raise HTTPException(503, "Translation failed") from exc
+        if result is None:
+            raise HTTPException(499, "Translation cancelled")
+        return Translation(
+            text=result,
+            target_language=target,
+            elapsed_ms=round((perf_counter() - start) * 1000, 2),
         )
 
     @app.post(
@@ -494,7 +554,7 @@ def create_app(
 
 def main(argv=None):
     p = argparse.ArgumentParser(
-        prog="qwen-asr-streamkit serve",
+        prog="voxstreamkit serve",
         description=__doc__,
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -504,11 +564,20 @@ def main(argv=None):
         "--model",
         dest="model_dir",
         default=argparse.SUPPRESS,
-        help="Local model directory, overrides QWEN_ASR_STREAMKIT_MODEL",
+        help="Local model directory, overrides VOXSTREAMKIT_MODEL",
     )
     p.add_argument("--backend", choices=("auto", "mlx", "torch"), default="auto")
     p.add_argument("--device", choices=("auto", "cpu", "cuda", "mps"), default="auto")
     p.add_argument("--language", default="zh", help="Recognition language for all requests")
+    p.add_argument(
+        "--translation-model",
+        help="Optional local HY-MT1.5-1.8B MLX directory for live text translation",
+    )
+    p.add_argument(
+        "--m4-translation",
+        action="store_true",
+        help="Fuse INT4 translation projections and verify draft tokens on Apple M4",
+    )
     p.add_argument(
         "--mlx-bits",
         type=int,

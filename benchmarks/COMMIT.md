@@ -3,7 +3,7 @@
 在 M4 上保留每 500 ms 的预览，把正式确认改到每 1000 ms 一次，配合固定的 8 秒重叠。两批连续录音的终稿按原规则归一化后，都与 1000 ms 刷新的基线逐字相同。两批共 1093 个计分字符，和每半秒确认相比只减少了 2 个错误，样本量不足以说明其他语料也有相同收益。
 
 ~~~bash
-.venv/bin/qwen-asr-streamkit --mic --backend mlx --mlx-bits 8 \
+.venv/bin/voxstreamkit --mic --backend mlx --mlx-bits 8 \
   --chunk-ms 500 --window-chunks 8 --commit-ms 1000 \
   --segment-ms 24000 --overlap-ms 8000 --encoder-cache exact --text-kv replay --json
 ~~~
@@ -61,7 +61,7 @@
 
 ## 行为与限制
 
-- [流式解码](../src/qwen_asr_streamkit/stream.py)默认仍按每次刷新确认。`--commit-ms` 需是刷新周期的正整数倍。只计新输入的真实音频，重放保留的音频不推进时钟。未到确认时刻，照常生成 `text`，保持之前确认的前缀不变。硬切段及 `finish()` 可直接定稿，滑窗切换只发布已确认部分。
+- [流式解码](../src/voxstreamkit/stream.py)默认仍按每次刷新确认。`--commit-ms` 需是刷新周期的正整数倍。只计新输入的真实音频，重放保留的音频不推进时钟。未到确认时刻，照常生成 `text`，保持之前确认的前缀不变。硬切段及 `finish()` 可直接定稿，滑窗切换只发布已确认部分。
 - `--commit-policy agreement` 可单独选择或叠加在确认周期上。只比较同段内的相邻两次预测。先保留尾部，再限制在两个 token 序列的共同前缀内，避免切断 UTF-8 字符。
 - 更多预览会增加解码量，按秒确认仍可能与直接每秒刷新产生不同的中间预测。例如 A 在 110 和 125 秒的已确认前缀长度有差异。这里的相同只针对实测归一化终稿。近似文本 KV、分块编码器、概率缓存、不同后端和其他语料需另测。
 

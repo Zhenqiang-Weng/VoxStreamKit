@@ -1,6 +1,6 @@
 # M4 上的解码器算子融合
 
-[服务开关](../API.md#m4-算子融合) · [Metal 内核](../src/qwen_asr_streamkit/backends/mlx_m4.py) · [四路数据](results/m4-fusion/summary.json) · [算子数据](results/m4-fusion/operators.json)
+[服务开关](../API.md#m4-算子融合) · [Metal 内核](../src/voxstreamkit/backends/mlx_m4.py) · [四路数据](results/m4-fusion/summary.json) · [算子数据](results/m4-fusion/operators.json)
 
 **建议先在错峰接入的 M4 服务上试用。** 四路错峰实测 P95 缩短 5.9%，P99 缩短 10.3%。四路整秒对齐时，确认轮的 P95 仍超过 200 ms，超时次数略增。为此保留显式开关 `--m4-fusion`，默认关闭。
 
@@ -46,10 +46,10 @@ Apple M4、16 GB 统一内存、MLX 0.33.0、MLX LM 0.32.2。两份常驻服务�
 按[数据准备步骤](SOAK.md#复现)准备三份普通话 FLEURS 录音及参考文本，按[安装说明](../API.md#启动与试跑)准备本地模型和依赖。分别在两个终端执行以下服务命令。
 
 ~~~bash
-.venv/bin/qwen-asr-streamkit serve --port 8000 --backend mlx --mlx-bits 8 \
+.venv/bin/voxstreamkit serve --port 8000 --backend mlx --mlx-bits 8 \
   --preview-cache --batch-wait-ms 1 --max-batch-size 4
 
-.venv/bin/qwen-asr-streamkit serve --port 8011 --backend mlx --mlx-bits 8 \
+.venv/bin/voxstreamkit serve --port 8011 --backend mlx --mlx-bits 8 \
   --preview-cache --batch-wait-ms 1 --max-batch-size 4 --m4-fusion
 ~~~
 
@@ -61,8 +61,8 @@ OUT=benchmarks/data/m4-fusion-repeat
   --base-pid "$(lsof -nP -t -iTCP:8000 -sTCP:LISTEN)" \
   --fused-pid "$(lsof -nP -t -iTCP:8011 -sTCP:LISTEN)"
 .venv/bin/python -u benchmarks/m4_ops.py --out "$OUT/operators.json"
-QWEN_ASR_STREAMKIT_TEST_DEVICES=mlx-m4 \
-QWEN_ASR_STREAMKIT_TEST_WAV=examples/fleurs-cmn.wav \
+VOXSTREAMKIT_TEST_DEVICES=mlx-m4 \
+VOXSTREAMKIT_TEST_WAV=examples/fleurs-cmn.wav \
   .venv/bin/python -m pytest -q tests/test_m4.py tests/test_model.py
 ~~~
 

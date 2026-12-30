@@ -1,6 +1,6 @@
 # M4 上的 INT8 分块交错矩阵乘
 
-[服务开关](../API.md#m4-int8-分块交错实验) · [Metal 实现](../src/qwen_asr_streamkit/backends/mlx_tiles.py) · [四路汇总](results/m4-tiles/summary.json) · [逐轮计时](results/m4-tiles/) · [算子计时](results/m4-tiles/operators.json)
+[服务开关](../API.md#m4-int8-分块交错实验) · [Metal 实现](../src/voxstreamkit/backends/mlx_tiles.py) · [四路汇总](results/m4-tiles/summary.json) · [逐轮计时](results/m4-tiles/) · [算子计时](results/m4-tiles/operators.json)
 
 **本次四路测试未达到确认轮 P95 低于 200 ms 的目标。** 与同场的 M4 融合版相比，错峰时分块版确认 P95 降低 3.82 ms，对齐时降低 8.97 ms。对齐时全轮 P95 降低 10.76%，但确认仍有 35.04% 超时。实验开关默认关闭。
 
@@ -65,11 +65,11 @@ Apple M4，16 GB 统一内存，Python 3.12.9，MLX 0.33.0，MLX-LM 0.32.2。两
 按照[安装说明](../API.md#启动与试跑)准备本机依赖和[三组 FLEURS 数据](SOAK.md#复现)，用 [pack-mlx](../GUIDE.md#mlx-int8-预处理) 导出一次。分别在两个终端启动服务。
 
 ~~~bash
-.venv/bin/qwen-asr-streamkit serve --host 127.0.0.1 --port 8020 \
+.venv/bin/voxstreamkit serve --host 127.0.0.1 --port 8020 \
   --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx --mlx-bits 8 \
   --preview-cache --max-batch-size 4 --batch-wait-ms 1 --m4-fusion
 
-.venv/bin/qwen-asr-streamkit serve --host 127.0.0.1 --port 8021 \
+.venv/bin/voxstreamkit serve --host 127.0.0.1 --port 8021 \
   --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx --mlx-bits 8 \
   --preview-cache --max-batch-size 4 --batch-wait-ms 1 --m4-int8-tiles
 ~~~
@@ -89,8 +89,8 @@ OUT=benchmarks/data/m4-tiles-repeat
 ~~~bash
 .venv/bin/python -u benchmarks/m4_tiles.py --out "$OUT/operators.json"
 .venv/bin/python -u benchmarks/m4_trace.py --out "$OUT/trace.json"
-QWEN_ASR_STREAMKIT_MODEL=models/Qwen3-ASR-0.6B-hf \
-QWEN_ASR_STREAMKIT_TEST_DEVICES=mlx-m4,mlx-tiles \
-QWEN_ASR_STREAMKIT_TEST_WAV=examples/fleurs-cmn.wav \
+VOXSTREAMKIT_MODEL=models/Qwen3-ASR-0.6B-hf \
+VOXSTREAMKIT_TEST_DEVICES=mlx-m4,mlx-tiles \
+VOXSTREAMKIT_TEST_WAV=examples/fleurs-cmn.wav \
   .venv/bin/python -m pytest -q
 ~~~

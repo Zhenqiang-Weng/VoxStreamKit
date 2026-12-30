@@ -8,8 +8,8 @@ from time import perf_counter, sleep
 
 import numpy as np
 
-from qwen_asr_streamkit import Stream, StreamConfig, load_backend
-from qwen_asr_streamkit.inputs import PACKET, wav_packets
+from voxstreamkit import Stream, StreamConfig, load_backend
+from voxstreamkit.inputs import PACKET, wav_packets
 
 ROOT = Path(__file__).parent
 DATA = ROOT / "data"

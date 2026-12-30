@@ -39,7 +39,7 @@ def mic_packets(stop: Event) -> Iterator[np.ndarray]:
     try:
         import sounddevice as sd
     except ImportError as exc:
-        raise RuntimeError("Microphone input requires qwen-asr-streamkit[mic]") from exc
+        raise RuntimeError("Microphone input requires voxstreamkit[mic]") from exc
 
     # PortAudio collects samples independently while the model runs. Bound the
     # backlog and report overflows instead of silently dropping speech.

@@ -37,7 +37,11 @@ h1 { font-size:clamp(27px,2.45vw,34px); line-height:1.3; font-weight:670; letter
 .platform svg { width:16px; height:16px }
 .light { color:#464a60; background:white; border:1px solid #dee1eb; font-size:14px; height:38px; padding:0 15px; box-shadow:0 2px 4px #1c244207 }
 .light:hover:not(:disabled) { background:#fcfbff; border-color:#b2a6fb; color:var(--violet) }
-#settings { margin-left:auto }
+.page-tools { display:flex; gap:10px; margin-left:auto }
+.language { position:relative; display:flex; align-items:center; padding:0; border-radius:9px; color:var(--accent) }
+.language svg { position:absolute; left:12px; pointer-events:none }
+.language .small { left:auto; right:10px; transform:rotate(90deg) }
+#target { appearance:none; height:100%; min-width:118px; margin:0; padding:0 31px 0 39px; border:none; background:transparent; cursor:pointer; font-weight:550 }
 .deck {
   isolation:isolate; position:relative; border-radius:22px; overflow:hidden; color:#fff;
   background:radial-gradient(ellipse at 71% 48%,#39287590,transparent 53%), linear-gradient(115deg,#121326 0%,#181936 49%,#17162f 100%);
@@ -82,13 +86,20 @@ h2 { font-size:18px; font-weight:640; line-height:1.3; letter-spacing:-.25px }
 .tools svg { width:18px; height:18px }
 .empty { flex:1; display:grid; place-content:center; justify-items:center; gap:15px; padding-bottom:5px; font-size:14px; color:#73798f; text-align:center }
 .empty svg { width:127px; height:87px; stroke:none }
-#transcript { overflow:auto; flex:1; margin:14px -6px 16px 0; padding:3px 10px 5px 0; line-height:1.92; font-size:clamp(19px,1.52vw,23px); color:#21253c; word-break:break-word; white-space:pre-wrap; scrollbar-width:thin; scrollbar-color:#ddddea transparent }
+#transcript,#translation { overflow:auto; flex:1; margin:14px -6px 16px 0; padding:3px 10px 5px 0; line-height:1.92; font-size:clamp(19px,1.52vw,23px); color:#21253c; overflow-wrap:anywhere; white-space:pre-wrap; scrollbar-width:thin; scrollbar-color:#ddddea transparent }
 #preview { color:#6a50ed; background:#f1efff; border-bottom:1.5px dashed #9e8bff; border-radius:3px }
 .result-bar { border-top:1px solid #eceef4; height:57px; color:var(--muted); gap:20px; font-size:13px }
 .key { gap:7px }
 .key:before { width:8px; height:8px; background:#292d43 }
 .draft:before { background:#8466fa }
-#count { margin-left:auto; font-variant-numeric:tabular-nums }
+#count,#translationTime { margin-left:auto; font-variant-numeric:tabular-nums }
+#historyPending { color:var(--accent); font-variant-numeric:tabular-nums }
+#targetName { color:var(--accent); background:#f1efff; border-radius:6px; padding:2px 8px; font-size:12px }
+#translationStatus:before { background:#adb2c1 }
+#translationStatus[data-state="pending"]:before { background:var(--violet) }
+#translationStatus[data-state="ready"]:before { background:#18b580 }
+#translationStatus[data-state="failed"]:before { background:#e84e68 }
+#retryTranslation { margin-left:0; color:var(--accent) }
 .link { margin-left:auto; gap:3px; font-size:13px; color:#686e83; height:32px }
 .link svg,.help svg { width:15px; height:15px }
 .help { gap:4px; line-height:1.5 }
@@ -148,6 +159,20 @@ td:first-child,th:first-child { text-align:left }
   .stats>div:not(:first-child) { padding-left:5% }
   .stats b { font-size:24px }
 }
+@media(min-width:801px) {
+  .bilingual .workspace { grid-template-columns:1fr 1fr; gap:18px }
+  .bilingual .result { height:clamp(250px,31vh,368px) }
+  .bilingual .result-bar { height:46px }
+  .bilingual .empty { gap:8px }
+  .bilingual .empty svg { height:72px }
+  .bilingual .metrics {
+    grid-column:1 / -1; height:auto; display:grid; grid-template-columns:40% 1fr;
+    column-gap:6%; padding-block:16px 19px; align-items:center;
+  }
+  .bilingual .stats { grid-column:1; grid-row:2; margin:10px 0 0 }
+  .bilingual .plot-head { grid-row:1; grid-column:2; border:0; padding:0 }
+  .bilingual .plot { grid-row:2; grid-column:2; margin:6px 0 0 }
+}
 @media(max-width:800px) {
   .nav { height:63px }
   .workspace { grid-template-columns:1fr; margin-top:16px }
@@ -158,6 +183,8 @@ td:first-child,th:first-child { text-align:left }
   .controls { padding:27px 24px 30px }
   #clock { font-size:52px }
   .heading { margin:24px 0 18px }
+  .page-tools:has(.language:not([hidden])) #settings span { display:none }
+  .page-tools:has(.language:not([hidden])) #settings { padding:0 9px }
   footer { flex-wrap:wrap; row-gap:8px }
   .actions button { padding-inline:15px }
 }
@@ -175,7 +202,14 @@ td:first-child,th:first-child { text-align:left }
   .heading { display:grid; grid-template-columns:1fr auto; margin:20px 0 15px; gap:5px 10px }
   .platform { grid-column:1; padding:0; font-size:12px; background:none; border:0; gap:5px }
   .platform svg { width:14px; height:14px }
-  #settings { grid-column:2; grid-row:1 / 3 }
+  .page-tools { grid-column:2; grid-row:1 / 3; gap:6px }
+  .language.light { padding:0 }
+  #target { min-width:0; padding:0 23px 0 11px }
+  .language svg:first-child { display:none }
+  .language .small { right:6px }
+  .bilingual .result { height:226px }
+  .bilingual .empty svg { height:62px }
+  .bilingual #transcript,.bilingual #translation { margin-block:8px; font-size:18px; line-height:1.75 }
   .controls { width:100%; padding:22px 17px 20px }
   .deck,.panel { border-radius:16px }
   #clock { font-size:43px; margin:10px 0 32px -1px }
@@ -189,6 +223,7 @@ td:first-child,th:first-child { text-align:left }
   .panel { padding:16px 18px 0 }
   .result { height:264px }
   .result-bar { height:45px; font-size:12px }
+  #translationPanel .result-bar { column-gap:10px; flex-wrap:wrap }
   .empty { padding-bottom:3px; gap:10px }
   .empty p { font-size:12px }
   .empty svg { width:106px; height:71px }
@@ -211,6 +246,9 @@ td:first-child,th:first-child { text-align:left }
   .panel { padding-inline:14px }
   .stats>div:not(:first-child) { padding-left:3.5% }
   .stats b { font-size:20px }
+  .heading:has(.language:not([hidden])) h1 { font-size:21px }
+  .heading:has(.language:not([hidden])) .platform { font-size:11px; gap:2px; white-space:nowrap }
+  .heading:has(.language:not([hidden])) .platform svg { display:none }
 }
 @media(prefers-reduced-motion:reduce) {
   * { animation:none!important; transition:none!important }

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>StreamKit · 专为 Apple M4 设计的实时语音转写</title>
+  <title>VoxStreamKit · 专为 Apple M4 设计的实时语音转写</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%236758ed' rx='9'/%3E%3Cpath d='M6 14v4m5-9v14m5-17v20m5-16v12m5-8v4' stroke='white' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="./demo/style.css">
   <script type="module" src="./demo/app.mjs"></script>
@@ -18,6 +18,7 @@
   <symbol id="i-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3" stroke="none" fill="currentColor"/></symbol>
   <symbol id="i-activity" viewBox="0 0 24 24"><path d="M2 12h4l3.5-9 5 18L18 12h4"/></symbol>
   <symbol id="i-text" viewBox="0 0 24 24"><path d="M4 5h16M4 10h11M4 15h16M4 20h10"/></symbol>
+  <symbol id="i-translate" viewBox="0 0 24 24"><path d="M2 5h12M8 2v3m3 0a17 17 0 0 1-8 12M5 9l6 6m1 6 5-12 5 12m-8-4h6"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="12.5" height="13" rx="2.4"/><path d="M15.5 5V4a1.6 1.6 0 0 0-1.6-1.6H4.3A1.9 1.9 0 0 0 2.5 4.3V14c0 1 .8 1.8 1.8 1.8H5"/></symbol>
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18m-12 0V3h6v3M5.5 6l1 14q0 1 1.5 1h8q1.5 0 1.5-1l1-14M10 10v7m4-7v7"/></symbol>
   <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></symbol>
@@ -32,11 +33,11 @@
 </svg>
 <header>
   <div class="wrap nav">
-    <div class="brand"><svg aria-hidden="true" viewBox="0 0 36 36"><rect width="36" height="36" rx="10" fill="url(#logo)"/><path d="M7.6 16v4m5.2-9v14M18 6.5v23m5.2-17.7v12.4m5.2-9.5v6.6" fill="none" stroke="white" stroke-linecap="round" stroke-width="2.9"/><defs><linearGradient id="logo" x1="0" y1="0" x2=".9" y2="1"><stop stop-color="#9780ff"/><stop offset="1" stop-color="#5036ea"/></linearGradient></defs></svg>StreamKit</div>
+    <div class="brand"><svg aria-hidden="true" viewBox="0 0 36 36"><rect width="36" height="36" rx="10" fill="url(#logo)"/><path d="M7.6 16v4m5.2-9v14M18 6.5v23m5.2-17.7v12.4m5.2-9.5v6.6" fill="none" stroke="white" stroke-linecap="round" stroke-width="2.9"/><defs><linearGradient id="logo" x1="0" y1="0" x2=".9" y2="1"><stop stop-color="#9780ff"/><stop offset="1" stop-color="#5036ea"/></linearGradient></defs></svg>VoxStreamKit</div>
     <nav>
       <span id="service" role="status">连接中</span>
       <a href="./docs" target="_blank" rel="noopener" aria-label="API 文档"><svg><use href="#i-book"/></svg><span>API 文档</span><svg class="small"><use href="#i-arrow"/></svg></a>
-      <a href="https://github.com/Zhenqiang-Weng/qwen-asr-streamkit" aria-label="GitHub 项目" target="_blank" rel="noopener"><svg class="github"><use href="#i-github"/></svg></a>
+      <a href="https://github.com/Zhenqiang-Weng/VoxStreamKit" aria-label="GitHub 项目" target="_blank" rel="noopener"><svg class="github"><use href="#i-github"/></svg></a>
     </nav>
   </div>
 </header>
@@ -44,7 +45,14 @@
   <div class="heading">
     <h1>实时语音转写</h1>
     <span class="platform"><svg aria-hidden="true"><use href="#i-chip"/></svg>专为 Apple M4 设计</span>
-    <button id="settings" class="light"><svg><use href="#i-settings"/></svg>识别设置</button>
+    <div class="page-tools">
+      <label class="language light" id="language" hidden>
+        <svg aria-hidden="true"><use href="#i-translate"/></svg>
+        <select id="target" aria-label="翻译目标语言"></select>
+        <svg aria-hidden="true" class="small"><use href="#i-next"/></svg>
+      </label>
+      <button id="settings" class="light" title="识别设置" aria-label="识别设置"><svg><use href="#i-settings"/></svg><span>识别设置</span></button>
+    </div>
   </div>
 
   <section class="deck" aria-label="音频输入" id="deck">
@@ -68,7 +76,7 @@
   <div class="workspace">
     <section class="panel result">
       <div class="section-head">
-        <svg class="accent"><use href="#i-text"/></svg><h2>转写结果</h2>
+        <svg class="accent"><use href="#i-text"/></svg><h2 id="resultTitle">转写结果</h2>
         <div class="tools">
           <button id="copy" title="复制已确认文字" aria-label="复制已确认文字" disabled><svg><use href="#i-copy"/></svg></button>
           <button id="download" title="下载已确认文字" aria-label="下载已确认文字" disabled><svg><use href="#i-down"/></svg></button>
@@ -94,6 +102,32 @@
         <span id="count">0 字</span>
       </div>
     </section>
+    <section class="panel result" id="translationPanel" hidden>
+      <div class="section-head">
+        <svg class="accent"><use href="#i-translate"/></svg><h2>实时译文</h2>
+        <span id="targetName"></span>
+        <div class="tools">
+          <button id="copyTranslation" title="复制译文" aria-label="复制译文" disabled><svg><use href="#i-copy"/></svg></button>
+          <button id="downloadTranslation" title="下载译文" aria-label="下载译文" disabled><svg><use href="#i-down"/></svg></button>
+        </div>
+      </div>
+      <div id="translation" tabindex="0" dir="auto" aria-label="译文" hidden></div>
+      <div class="empty" id="translationEmpty">
+        <svg viewBox="0 0 134 92" aria-hidden="true">
+          <path d="M29 12h51a9 9 0 0 1 9 9v23a9 9 0 0 1-9 9H48L33 65V53h-4a9 9 0 0 1-9-9V21a9 9 0 0 1 9-9" fill="#edeaff" stroke="#d7d1fe" stroke-width="1.5"/>
+          <path d="M38 26h25m-12-6v6m7 0q-3 12-18 19m4-14q4 9 16 14" stroke="#a595f7" stroke-width="2.8"/>
+          <path d="M72 32h34q9 0 9 9v22q0 9-9 9h-4v10L90 72H72q-9 0-9-9V41q0-9 9-9" fill="white" stroke="#bbb4fb" stroke-width="1.7"/>
+          <path d="m80 62 9-21 9 21m-14-7h10" stroke="#998bf4" stroke-width="3"/>
+        </svg>
+        <p id="translationHint">原文确认后，译文会在这里更新</p>
+      </div>
+      <div class="result-bar">
+        <span class="key" id="translationStatus" role="status"></span>
+        <span id="historyPending" hidden></span>
+        <button class="link" id="retryTranslation" hidden>重试</button>
+        <span id="translationTime" title="从发出本次翻译请求到浏览器收到译文"></span>
+      </div>
+    </section>
     <section class="panel metrics">
       <div class="section-head">
         <svg class="accent"><use href="#i-activity"/></svg><h2>实时性能</h2>
@@ -113,7 +147,7 @@
     </section>
   </div>
   <footer>
-    <span class="runtime">Qwen3-ASR-0.6B<span id="backend"></span></span>
+    <span class="runtime">推理后端<span id="backend"></span></span>
     <span id="cadence"></span>
     <span class="privacy"><svg><use href="#i-shield"/></svg>服务端不保留录音</span>
   </footer>

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from time import perf_counter
 
-from qwen_asr_streamkit.numbers_zh import format_numbers
+from voxstreamkit.numbers_zh import format_numbers
 
 if __package__:
     from .api_streams import health, replay

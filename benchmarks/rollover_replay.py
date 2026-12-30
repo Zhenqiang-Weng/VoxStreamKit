@@ -7,8 +7,8 @@ from pathlib import Path
 
 import numpy as np
 
-from qwen_asr_streamkit import Stream, load_backend
-from qwen_asr_streamkit.server import DEFAULT_CONFIG
+from voxstreamkit import Stream, load_backend
+from voxstreamkit.server import DEFAULT_CONFIG
 
 from .compare import distance, normalize
 from .soak import RATE, corpus

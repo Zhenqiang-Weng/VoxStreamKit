@@ -83,7 +83,7 @@
 2. **仅动态回退**在确认前检查即将锁定的最后 4 个 token。最近三轮中有同前缀但不同候选，或本轮第一、第二候选对数概率差小于 2 时，取最早符合条件的位置。该位置近期发生了改写，或分差小于 1，就暂缓确认到该位置之前。总回退最多扩至 8 个 token，仍需保证 UTF-8 字符完整。
 3. **局部 Beam 2、3、4**用相同规则定位，每轮最多搜索一处。分支只共享本轮新音频和分歧前的 KV，并行扩展最多 3 个 token。每步按累计对数概率保留前 K 条路径，再给相同的后续最多 2 个 token 打分，必要时包含 EOS。按等长路径总分选优，同时保留原贪心路径作兜底。回退判断使用重打分后的分差。搜索只会改写尚未确认的文字，无法直接处理局部 token 数不同的替换。
 
-不足 200 ms 的尾包会触发最终复核，检查末尾最多 8 个可变 token，随后全部确认。整块结束时直接锁定最后一次输出。[实现](../src/qwen_asr_streamkit/beam.py) · [命令行和 Python 接口](../GUIDE.md#动态回退与局部二次解码)
+不足 200 ms 的尾包会触发最终复核，检查末尾最多 8 个可变 token，随后全部确认。整块结束时直接锁定最后一次输出。[实现](../src/voxstreamkit/beam.py) · [命令行和 Python 接口](../GUIDE.md#动态回退与局部二次解码)
 
 ## 数据和计时
 
@@ -125,8 +125,8 @@ out=benchmarks/data/timing/strategy/lecture-repeat
 使用同一份本地权重和仓库中的普通话样本，分别在 MLX、PyTorch MPS 和 PyTorch CPU 上运行[模型测试](../tests/test_model.py)。三个后端各通过 3 项，覆盖草稿接受与拒绝、批量分支与独立重放的分数对比、分支对原缓存的隔离及失配后复核。上面的长语音耗时只来自 MLX INT8。
 
 ~~~bash
-QWEN_ASR_STREAMKIT_TEST_DEVICES=mlx,mps,cpu \
-  QWEN_ASR_STREAMKIT_TEST_WAV=examples/fleurs-cmn.wav HF_HUB_OFFLINE=1 \
+VOXSTREAMKIT_TEST_DEVICES=mlx,mps,cpu \
+  VOXSTREAMKIT_TEST_WAV=examples/fleurs-cmn.wav HF_HUB_OFFLINE=1 \
   .venv/bin/python -m pytest tests/test_model.py -q \
   -k 'real_branch_batch or real_local_review or real_draft_verification'
 ~~~

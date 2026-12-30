@@ -10,7 +10,7 @@ from time import perf_counter
 
 import numpy as np
 
-from qwen_asr_streamkit.stream import SAMPLE_RATE, Event, Stats
+from voxstreamkit.stream import SAMPLE_RATE, Event, Stats
 
 
 def displayed(raw):

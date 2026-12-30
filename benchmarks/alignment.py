@@ -10,8 +10,8 @@ from statistics import median
 
 import numpy as np
 
-from qwen_asr_streamkit import Stream, load_backend
-from qwen_asr_streamkit.handoff import align_text
+from voxstreamkit import Stream, load_backend
+from voxstreamkit.handoff import align_text
 
 from .compare import normalize
 from .edges import RADIUS, align, count_near
@@ -232,7 +232,7 @@ def main():
                 parser.error("Anchors require at least one labeled recording")
             write(target / "anchors.csv", results)
             return
-        from qwen_asr_streamkit.server import DEFAULT_CONFIG
+        from voxstreamkit.server import DEFAULT_CONFIG
 
         directory.mkdir(parents=True, exist_ok=True)
         cfg = replace(DEFAULT_CONFIG, preview_cache=True)

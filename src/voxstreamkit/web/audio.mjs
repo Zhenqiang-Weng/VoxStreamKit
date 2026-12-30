@@ -28,7 +28,7 @@ export async function upload(job, file, limit) {
   const response = await fetch("./v1/audio/transcriptions", {method:"POST", body:form, signal});
   if (!response.ok) throw await problem(response);
   if (!response.headers.get("content-type")?.startsWith("text/event-stream")) {
-    throw new Error("当前服务不支持 SSE，请升级到 StreamKit v0.3.0 或更高版本。");
+    throw new Error("当前服务不支持 SSE，请升级到 VoxStreamKit v0.3.0 或更高版本。");
   }
   for await (const event of sse(response.body)) {
     signal.throwIfAborted();

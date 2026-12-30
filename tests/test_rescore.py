@@ -1,7 +1,7 @@
 import pytest
 
-from qwen_asr_streamkit import StreamConfig
-from qwen_asr_streamkit.rescore import TailScorer
+from voxstreamkit import StreamConfig
+from voxstreamkit.rescore import TailScorer
 
 EOS = ((0, -0.01), (8, -5.1))
 

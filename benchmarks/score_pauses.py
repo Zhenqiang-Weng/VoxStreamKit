@@ -6,8 +6,8 @@ from pathlib import Path
 
 import numpy as np
 
-from qwen_asr_streamkit import StreamConfig, load_backend
-from qwen_asr_streamkit.inputs import wav_packets
+from voxstreamkit import StreamConfig, load_backend
+from voxstreamkit.inputs import wav_packets
 
 if __package__:
     from .compare import accuracy, distance, normalize, occurrences, run

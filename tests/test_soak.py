@@ -14,7 +14,7 @@ from benchmarks.score_alignment_soak import handoff_metrics, matched_rounds, sch
 from benchmarks.score_rollover_soak import paired_previews, preview_summary
 from benchmarks.score_tail_soak import account, first_previews
 from benchmarks.soak import RATE, plan, score, transport_times
-from qwen_asr_streamkit.latency import RoundTiming
+from voxstreamkit.latency import RoundTiming
 
 
 def test_gc_probe_uses_shared_clock_and_excludes_startup_and_teardown(tmp_path):

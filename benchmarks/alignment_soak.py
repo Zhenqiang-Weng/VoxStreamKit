@@ -38,7 +38,7 @@ def service(
     argv = [
         sys.executable,
         "-m",
-        "benchmarks.gc_probe" if trace_gc else "qwen_asr_streamkit",
+        "benchmarks.gc_probe" if trace_gc else "voxstreamkit",
         "serve",
         "--port",
         str(port),

@@ -11,7 +11,7 @@ import pytest
 
 pytest.importorskip("websockets.asyncio.client")
 from examples.stream_client import microphone, transcribe
-from qwen_asr_streamkit.client import stream_pcm
+from voxstreamkit.client import stream_pcm
 
 
 @pytest.fixture
@@ -40,7 +40,7 @@ def socket(monkeypatch):
         finally:
             ws.closed = True
 
-    monkeypatch.setattr("qwen_asr_streamkit.client.connect", connect)
+    monkeypatch.setattr("voxstreamkit.client.connect", connect)
     return ws
 
 

@@ -9,8 +9,8 @@ from time import perf_counter_ns
 import mlx.core as mx
 import numpy as np
 
-from qwen_asr_streamkit import load_backend
-from qwen_asr_streamkit.backends.mlx_tiles import CompactLinear
+from voxstreamkit import load_backend
+from voxstreamkit.backends.mlx_tiles import CompactLinear
 
 OUT = Path(__file__).parent / "results" / "m4-tiles" / "operators.json"
 PROJECTIONS = ("qkv", "output", "gate_up", "down")
@@ -88,7 +88,7 @@ def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--model", default=os.getenv("QWEN_ASR_STREAMKIT_MODEL", "models/Qwen3-ASR-0.6B-mlx-int8")
+        "--model", default=os.getenv("VOXSTREAMKIT_MODEL", "models/Qwen3-ASR-0.6B-mlx-int8")
     )
     parser.add_argument("--layers", type=int, default=6)
     parser.add_argument("--repeats", type=int, default=16)

@@ -75,7 +75,7 @@ A 在 140.2 秒曾短暂显示正确的“巴黎”，到 141 秒选中的提案
 3. **融合原始概率。** 对当前候选计算 `2 × 当前概率 + 各匹配历史轮的概率之和`。未进入某轮前 5 的项按 0 处理。替换候选必须曾在匹配的历史里排第一，在当前轮仍位于前 5 且落后首选不超过 3 个自然对数单位。排除 EOS。每次最多取一个相对原首选概率增益最大且为正的位置。
 4. **用新音频检查后文。** 复用该位置之前的 KV，给替换后的相同后续最多两个 token 打分，可含 EOS。仅当融合分数的对数增益加上后文对数概率的变化大于 0，且 UTF-8 字符完整时才替换。只做等 token 数的替换。已确认前缀和候选缓存分开维护。
 
-不足 200 ms 的尾包会运行一次最终推理并确认全部文字。刚好整块结束时直接锁定最后一次输出。达到单轮生成上限时只记原始候选，不做替换。[实现](../src/qwen_asr_streamkit/fusion.py) · [命令行和 Python 接口](../GUIDE.md#跨轮候选融合)
+不足 200 ms 的尾包会运行一次最终推理并确认全部文字。刚好整块结束时直接锁定最后一次输出。达到单轮生成上限时只记原始候选，不做替换。[实现](../src/voxstreamkit/fusion.py) · [命令行和 Python 接口](../GUIDE.md#跨轮候选融合)
 
 ## 实验设计
 
@@ -105,7 +105,7 @@ uv run --no-project --with matplotlib --with numpy python benchmarks/plot_beam.p
 跨后端的[真实模型测试](../tests/test_model.py)检查了历史队列长度、前 5 个概率与实际生成 token 的对应关系、草稿验证及确认周期。MLX、PyTorch MPS 和 CPU 各通过一项。长录音耗时仅来自 MLX INT8。
 
 ~~~bash
-QWEN_ASR_STREAMKIT_TEST_DEVICES=mlx,mps,cpu \
-  QWEN_ASR_STREAMKIT_TEST_WAV=examples/fleurs-cmn.wav HF_HUB_OFFLINE=1 \
+VOXSTREAMKIT_TEST_DEVICES=mlx,mps,cpu \
+  VOXSTREAMKIT_TEST_WAV=examples/fleurs-cmn.wav HF_HUB_OFFLINE=1 \
   .venv/bin/python -m pytest tests/test_model.py -q -k real_fusion_posteriors
 ~~~

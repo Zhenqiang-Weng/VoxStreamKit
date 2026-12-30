@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
 
-from qwen_asr_streamkit import Stream, StreamConfig
-from qwen_asr_streamkit.decoding import Prompt
+from voxstreamkit import Stream, StreamConfig
+from voxstreamkit.decoding import Prompt
 
 
 class Spy:
@@ -156,7 +156,7 @@ def test_cli_json_and_stdin(monkeypatch, capsys):
     import json
     from types import SimpleNamespace
 
-    from qwen_asr_streamkit import cli
+    from voxstreamkit import cli
 
     audio = io.BytesIO(np.zeros(16023, dtype="<i2").tobytes())
     monkeypatch.setattr(cli.sys, "stdin", SimpleNamespace(buffer=audio))
@@ -619,7 +619,7 @@ def test_fast_rollover_requires_fixed_audio_overlap():
 
 
 def test_rollover_rejects_prebuilt_kv_if_the_audio_window_changed():
-    from qwen_asr_streamkit.decoding import Decoder
+    from voxstreamkit.decoding import Decoder
 
     backend = Spy(b"a", b"b", b"c", b"d")
     backend.prefill_audio_kv = lambda cache, head, audio: cache.extend((*head, *audio[:, 0]))

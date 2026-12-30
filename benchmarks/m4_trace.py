@@ -9,9 +9,9 @@ from time import perf_counter
 
 import numpy as np
 
-from qwen_asr_streamkit import load_backend
-from qwen_asr_streamkit.batching import DynamicBatcher
-from qwen_asr_streamkit.server import DEFAULT_CONFIG
+from voxstreamkit import load_backend
+from voxstreamkit.batching import DynamicBatcher
+from voxstreamkit.server import DEFAULT_CONFIG
 
 if __package__:
     from .m4_fusion import corpus

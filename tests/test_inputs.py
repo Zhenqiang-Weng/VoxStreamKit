@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from qwen_asr_streamkit.inputs import mic_packets, pcm_packets, wav_packets
+from voxstreamkit.inputs import mic_packets, pcm_packets, wav_packets
 
 
 def test_wav_including_short_last_packet(tmp_path):

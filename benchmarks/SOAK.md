@@ -63,7 +63,7 @@ Apple M4，16 GB 统一内存，单进程运行 Qwen3-ASR-0.6B-hf。MLX Metal，
 .venv/bin/python benchmarks/prepare_fleurs.py
 .venv/bin/python benchmarks/prepare_fleurs.py --second
 .venv/bin/python benchmarks/prepare_fleurs.py --third
-.venv/bin/qwen-asr-streamkit serve --backend mlx --mlx-bits 8 \
+.venv/bin/voxstreamkit serve --backend mlx --mlx-bits 8 \
   --preview-cache --batch-wait-ms 1 --max-batch-size 4
 ~~~
 

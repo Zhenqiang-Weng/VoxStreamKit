@@ -5,9 +5,9 @@ from math import log
 import numpy as np
 import pytest
 
-from qwen_asr_streamkit import Stream, StreamConfig
-from qwen_asr_streamkit.decoding import Prompt
-from qwen_asr_streamkit.fusion import PosteriorFusion
+from voxstreamkit import Stream, StreamConfig
+from voxstreamkit.decoding import Prompt
+from voxstreamkit.fusion import PosteriorFusion
 
 A, X = ord("a"), ord("x")
 

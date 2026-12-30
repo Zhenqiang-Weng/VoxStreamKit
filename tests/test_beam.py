@@ -3,9 +3,9 @@
 import numpy as np
 import pytest
 
-from qwen_asr_streamkit import Stream, StreamConfig
-from qwen_asr_streamkit.beam import LocalReview
-from qwen_asr_streamkit.decoding import Prompt
+from voxstreamkit import Stream, StreamConfig
+from voxstreamkit.beam import LocalReview
+from voxstreamkit.decoding import Prompt
 
 
 class BranchModel:

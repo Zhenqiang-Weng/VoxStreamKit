@@ -4,7 +4,7 @@ import argparse
 import json
 from dataclasses import replace
 
-from qwen_asr_streamkit import Stream, StreamConfig, load_backend
+from voxstreamkit import Stream, StreamConfig, load_backend
 
 if __package__:
     from .realtime import DATA, audio, clips, play, record

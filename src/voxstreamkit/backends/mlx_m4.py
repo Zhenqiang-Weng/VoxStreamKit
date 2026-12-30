@@ -72,7 +72,7 @@ def check_device(args, bits):
         raise ValueError("--m4-fusion requires the Qwen3-ASR-0.6B-hf MLX INT8 layout")
 
 
-def _pack(*layers, ready=None):
+def pack_projections(*layers, ready=None):
     """Join output rows without requantizing. Keep the standard API via shared views."""
     merged = copy(layers[0])
     if ready is not None:
@@ -142,8 +142,8 @@ class M4Fusion:
             a, m = block.self_attn, block.mlp
             qkv = None if packed is None else packed[f"layers.{index}.self_attn.qkv"]
             gate = None if packed is None else packed[f"layers.{index}.mlp.gate_up"]
-            self.qkv.append(_pack(a.q_proj, a.k_proj, a.v_proj, ready=qkv))
-            self.gate_up.append(_pack(m.gate_proj, m.up_proj, ready=gate))
+            self.qkv.append(pack_projections(a.q_proj, a.k_proj, a.v_proj, ready=qkv))
+            self.gate_up.append(pack_projections(m.gate_proj, m.up_proj, ready=gate))
         mx.eval(self.qkv, self.gate_up, lm.parameters())
         self.output = [layer.self_attn.o_proj for layer in lm.layers]
         self.down = [layer.mlp.down_proj for layer in lm.layers]

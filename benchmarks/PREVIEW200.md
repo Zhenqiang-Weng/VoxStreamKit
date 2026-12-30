@@ -1,13 +1,13 @@
 # M4 上的 200 ms 预览与 1000 ms 确认
 
-[下载 FLEURS A 原声转写演示](https://github.com/Zhenqiang-Weng/qwen-asr-streamkit/releases/download/v0.1.0/qwen-asr-streamkit-m4-zh.mp4) · [逐轮时间图](results/realtime/preview200/continuous.png) · [数据汇总](results/realtime/preview200/summary.json)
+[下载 FLEURS A 原声转写演示](https://github.com/Zhenqiang-Weng/VoxStreamKit/releases/download/v0.1.0/qwen-asr-streamkit-m4-zh.mp4) · [逐轮时间图](results/realtime/preview200/continuous.png) · [数据汇总](results/realtime/preview200/summary.json)
 
 **单路平均吞吐能跟上语速，无法保证每 200 ms 更新一次。** 三条连续录音共 526.28 秒，2630 次完整更新中 31 次超过 200 ms，约占 1.18%。三条都能追上音频时钟。若界面允许偶发延迟，200 ms 可以更早展示首字。对更新间隔敏感时，可优先用[500 ms 预览、1 秒确认](COMMIT.md)留出算力余量。
 
 在一台 16 GB Apple M4 上运行本地 Qwen3-ASR-0.6B-hf，单路 MLX INT8 解码器、FP16 音频塔。每 200 ms 生成临时文字，每 1000 ms 检查能否扩展 `stable_text`，仍允许改写尾部 4 个 token。固定 4 秒编码窗口、24 秒上下文、8 秒重叠，使用精确前端缓存和文本重放。关闭注意力丢弃、热词和历史加分。
 
 ~~~bash
-.venv/bin/qwen-asr-streamkit --mic --backend mlx --mlx-bits 8 \
+.venv/bin/voxstreamkit --mic --backend mlx --mlx-bits 8 \
   --chunk-ms 200 --window-chunks 20 --commit-ms 1000 \
   --segment-ms 24000 --overlap-ms 8000 --json
 ~~~

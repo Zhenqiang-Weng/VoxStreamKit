@@ -53,10 +53,10 @@ Mac mini M4，16 GiB，Qwen3-ASR-0.6B，预打包 MLX INT8 compact。使用[原 
 
 ## 缓存与注意力
 
-- [环形 KV](../src/qwen_asr_streamkit/backends/mlx_ring.py)为每条流、每一层单独分配 K 和 V，形状为 `[1, 8, 544, 128]`，FP16。全模型 28 层的常规 KV 合计约 59.5 MiB。第 20 秒开始预建时，活动窗可写前 416 个逻辑位置，余下 128 个位置留给新提示头和两个共 104 个 token 的音频块。跨界写入通过 MLX 的 Metal 切片更新拆成两段。任一侧超出可写范围时先分离、扩容，禁止覆盖另一侧的有效行。
+- [环形 KV](../src/voxstreamkit/backends/mlx_ring.py)为每条流、每一层单独分配 K 和 V，形状为 `[1, 8, 544, 128]`，FP16。全模型 28 层的常规 KV 合计约 59.5 MiB。第 20 秒开始预建时，活动窗可写前 416 个逻辑位置，余下 128 个位置留给新提示头和两个共 104 个 token 的音频块。跨界写入通过 MLX 的 Metal 切片更新拆成两段。任一侧超出可写范围时先分离、扩容，禁止覆盖另一侧的有效行。
 - 从旧窗读完对齐信息，再将预建位置作为新起点。逻辑位置独立用于 RoPE，物理位置以环容量取余。删去历史后，高层 KV 仍受旧因果前缀影响，因此保留的音频投影按新提示头重算。预建未完成时只将缺少的部分随新输入重放。旧文本在确认时重新解码。
 - 跨环尾或插入预览文本时，Metal 内核直接读取物理槽位。每个 SIMD 组同时处理 8 个查询，按 16 个键一块更新 FP32 最大值、归一化分母和加权和。因果边界在预览文本的插入点前后分别计算。只有 1 到 4 行查询时，改为 32 个 SIMD 组沿键序列分工，在线程组内合并结果。普通连续区间沿用 MLX 的融合注意力。常规推理不需要把整段 KV 线性化。分支评分、对齐诊断与显式读取仍可按逻辑顺序取出所需内容。
-- [服务调度](../src/qwen_asr_streamkit/batching.py)在编码前检查队列，给已经执行中的续写有限的优先权。普通上限是 4 步或新输入等待 50 ms。较早到达且已花费至少一半预算的确认轮可延至 6 步或 80 ms，具体条件见 [API 说明](../API.md#m4-环形-kv-与短续写优先级)。调度只发生在两次模型前向之间，内核的分块本身不提供抢占能力。实验还启用了短续写提前提交和一次贪心草稿重验，整体对比无法分离每项改动的贡献。
+- [服务调度](../src/voxstreamkit/batching.py)在编码前检查队列，给已经执行中的续写有限的优先权。普通上限是 4 步或新输入等待 50 ms。较早到达且已花费至少一半预算的确认轮可延至 6 步或 80 ms，具体条件见 [API 说明](../API.md#m4-环形-kv-与短续写优先级)。调度只发生在两次模型前向之间，内核的分块本身不提供抢占能力。实验还启用了短续写提前提交和一次贪心草稿重验，整体对比无法分离每项改动的贡献。
 
 ## 单路配对核对
 
@@ -78,4 +78,4 @@ caffeinate -i .venv/bin/python -u -m benchmarks.rollover_soak \
 .venv/bin/python -m benchmarks.score_adaptive benchmarks/results/m4-tail/adaptive "$OUT"
 ~~~
 
-去掉 `--m4-ring` 并换用新的输出目录，即可在当前代码上复测普通 compact 调度。数值与缓存边界测试可用 `QWEN_ASR_STREAMKIT_TEST_DEVICES=mlx-ring .venv/bin/python -m pytest -q tests/test_ring.py`。
+去掉 `--m4-ring` 并换用新的输出目录，即可在当前代码上复测普通 compact 调度。数值与缓存边界测试可用 `VOXSTREAMKIT_TEST_DEVICES=mlx-ring .venv/bin/python -m pytest -q tests/test_ring.py`。

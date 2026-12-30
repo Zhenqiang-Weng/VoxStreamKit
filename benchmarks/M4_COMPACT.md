@@ -1,6 +1,6 @@
 # M4 单份 INT8 权重与中文识别
 
-[启动方式](../API.md#m4-单份权重与中文识别) · [原四路汇总](results/m4-compact/summary.json) · [另外 36 段](results/m4-compact/remaining/summary.json) · [原始计时](results/m4-compact/) · [Metal 实现](../src/qwen_asr_streamkit/backends/mlx_tiles.py)
+[启动方式](../API.md#m4-单份权重与中文识别) · [原四路汇总](results/m4-compact/summary.json) · [另外 36 段](results/m4-compact/remaining/summary.json) · [原始计时](results/m4-compact/) · [Metal 实现](../src/voxstreamkit/backends/mlx_tiles.py)
 
 ## 四项推理优化
 
@@ -22,7 +22,7 @@ Apple M4 16 GB，MLX 0.33.0，MLX-LM 0.32.2。两个本机服务从相同的 Qwe
 
 - 先用之前 12 段普通话 FLEURS 比较方案。错峰接入间隔 1333 ms，确认对齐间隔 1000 ms。每种方式按基线、新版、新版、基线的顺序重放。每版每种方式共 1294 轮，含 254 个确认事件。合并原始样本计算分位数。
 - 其余 36 段按原文件顺序分成四路，每路 9 段，分别 87.96、99.20、101.50、99.22 秒。仅做一次对齐配对。它们和前 12 段没有重叠，仍来自同一语料，过去其他实验也用过这批录音。
-- 两个服务都输出原始转写。按[原有评分规则](compare.py)对每路拼接后的终稿计算编辑距离。另将两个版本的每个最终分段都用相同的[数字转换函数](../src/qwen_asr_streamkit/numbers_zh.py)处理，再拼接计分。两组评分使用同一份参考稿和相同分母。格式转换耗时不计入本轮 WebSocket 延迟。
+- 两个服务都输出原始转写。按[原有评分规则](compare.py)对每路拼接后的终稿计算编辑距离。另将两个版本的每个最终分段都用相同的[数字转换函数](../src/voxstreamkit/numbers_zh.py)处理，再拼接计分。两组评分使用同一份参考稿和相同分母。格式转换耗时不计入本轮 WebSocket 延迟。
 
 ## 12 段开发样本
 
@@ -67,11 +67,11 @@ Apple M4 16 GB，MLX 0.33.0，MLX-LM 0.32.2。两个本机服务从相同的 Qwe
 按[指南](../GUIDE.md#mlx-int8-预处理)导出一次模型，准备[三份本地 FLEURS 录音和参考稿](SOAK.md#复现)。在两个终端分别启动服务。为了分别计分，压测命令保留原始转写，脚本在收到终稿后计算数字格式化评分。
 
 ~~~bash
-.venv/bin/qwen-asr-streamkit serve --port 8020 --backend mlx --mlx-bits 8 \
+.venv/bin/voxstreamkit serve --port 8020 --backend mlx --mlx-bits 8 \
   --model models/Qwen3-ASR-0.6B-mlx-int8 --preview-cache --max-batch-size 4 \
   --batch-wait-ms 1 --m4-int8-tiles
 
-.venv/bin/qwen-asr-streamkit serve --port 8021 --backend mlx --mlx-bits 8 \
+.venv/bin/voxstreamkit serve --port 8021 --backend mlx --mlx-bits 8 \
   --model models/Qwen3-ASR-0.6B-mlx-int8 --preview-cache --max-batch-size 4 \
   --batch-wait-ms 1 --m4-compact --sentence-guard
 ~~~
@@ -96,8 +96,8 @@ done
 
 ~~~bash
 .venv/bin/python benchmarks/m4_tiles.py --compact --out "$OUT/operators.json"
-QWEN_ASR_STREAMKIT_TEST_DEVICES=mlx-compact \
-QWEN_ASR_STREAMKIT_TEST_WAV=examples/fleurs-cmn.wav \
-QWEN_ASR_STREAMKIT_MODEL=models/Qwen3-ASR-0.6B-hf \
+VOXSTREAMKIT_TEST_DEVICES=mlx-compact \
+VOXSTREAMKIT_TEST_WAV=examples/fleurs-cmn.wav \
+VOXSTREAMKIT_MODEL=models/Qwen3-ASR-0.6B-hf \
   .venv/bin/python -m pytest -q
 ~~~

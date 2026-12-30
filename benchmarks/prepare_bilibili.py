@@ -72,7 +72,7 @@ def sample_audio(bvid, cid):
         "--referer",
         "https://www.bilibili.com/",
         "-A",
-        "qwen-asr-streamkit/0.1.0",
+        "voxstreamkit/0.1.0",
     )
 
 

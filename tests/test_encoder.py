@@ -1,9 +1,9 @@
 import numpy as np
 import pytest
 
-from qwen_asr_streamkit import StreamConfig
-from qwen_asr_streamkit.decoding import TextKV
-from qwen_asr_streamkit.encoder import EncoderCache, log_mel_frames
+from voxstreamkit import StreamConfig
+from voxstreamkit.decoding import TextKV
+from voxstreamkit.encoder import EncoderCache, log_mel_frames
 
 
 def test_incremental_mel_matches_full_with_reflection_and_louder_tail():

@@ -2,7 +2,7 @@ import numpy as np
 
 from benchmarks.alignment import measure
 from benchmarks.compare import accuracy, distance, normalize
-from qwen_asr_streamkit.handoff import Boundaries, _monotone, align_text, select_suffix
+from voxstreamkit.handoff import Boundaries, _monotone, align_text, select_suffix
 
 
 def test_provisional_punctuation_and_partial_utf8_do_not_shift_the_split():

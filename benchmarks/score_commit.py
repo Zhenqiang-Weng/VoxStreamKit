@@ -3,7 +3,7 @@
 import json
 from statistics import median
 
-from qwen_asr_streamkit import StreamConfig
+from voxstreamkit import StreamConfig
 
 if __package__:
     from .compare import distance, normalize

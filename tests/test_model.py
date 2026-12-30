@@ -7,16 +7,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from qwen_asr_streamkit import Stream, StreamConfig, load_backend
-from qwen_asr_streamkit.beam import LocalReview
-from qwen_asr_streamkit.decoding import Decoder, LMRequest
-from qwen_asr_streamkit.inputs import wav_packets
+from voxstreamkit import Stream, StreamConfig, load_backend
+from voxstreamkit.beam import LocalReview
+from voxstreamkit.decoding import Decoder, LMRequest
+from voxstreamkit.inputs import wav_packets
 
-WAV = os.getenv("QWEN_ASR_STREAMKIT_TEST_WAV")
-MODEL = Path(os.getenv("QWEN_ASR_STREAMKIT_MODEL", "models/Qwen3-ASR-0.6B-hf"))
-pytestmark = pytest.mark.skipif(
-    not WAV, reason="Set QWEN_ASR_STREAMKIT_TEST_WAV for real inference"
-)
+WAV = os.getenv("VOXSTREAMKIT_TEST_WAV")
+MODEL = Path(os.getenv("VOXSTREAMKIT_MODEL", "models/Qwen3-ASR-0.6B-hf"))
+pytestmark = pytest.mark.skipif(not WAV, reason="Set VOXSTREAMKIT_TEST_WAV for real inference")
 
 
 @pytest.fixture(scope="module")
@@ -26,9 +24,7 @@ def recording():
     return samples.astype(np.float32) / 32768.0
 
 
-@pytest.fixture(
-    scope="module", params=os.getenv("QWEN_ASR_STREAMKIT_TEST_DEVICES", "auto").split(",")
-)
+@pytest.fixture(scope="module", params=os.getenv("VOXSTREAMKIT_TEST_DEVICES", "auto").split(","))
 def backend(request):
     if request.param in ("mlx-m4", "mlx-tiles", "mlx-compact", "mlx-experimental", "mlx-ring"):
         return load_backend(
@@ -88,7 +84,7 @@ def test_end_to_end(backend, recording):
         if a.segment == b.segment:
             assert b.text.startswith(a.stable_text)
     print(backend.name, events[-1].text)
-    if expected := os.getenv("QWEN_ASR_STREAMKIT_EXPECTED"):
+    if expected := os.getenv("VOXSTREAMKIT_EXPECTED"):
         assert "".join(e.text for e in events if e.final) == expected
 
 
@@ -132,7 +128,7 @@ def _numpy(tensor):
 
 
 def test_exact_cache_matches_native_encoder(backend, recording):
-    from qwen_asr_streamkit.encoder import EncoderCache
+    from voxstreamkit.encoder import EncoderCache
 
     # Keep peaks fixed across the window, so the first CNN block is reusable.
     samples = np.tile(recording[:16000], 4)
@@ -479,8 +475,8 @@ def test_mlx_encoder_batch_preserves_independent_histories(backend, recording):
     if not backend.name.startswith("mlx/"):
         pytest.skip("MLX-specific packed audio encoder")
 
-    from qwen_asr_streamkit.decoding import AudioRequest
-    from qwen_asr_streamkit.encoder import EncoderCache
+    from voxstreamkit.decoding import AudioRequest
+    from voxstreamkit.encoder import EncoderCache
 
     samples = np.tile(recording, 2)
     sources = [samples, samples[::-1].copy(), 0.6 * samples]

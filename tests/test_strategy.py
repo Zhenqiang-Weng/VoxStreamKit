@@ -7,7 +7,7 @@ import pytest
 
 from benchmarks.official_mlx import CumulativeStream
 from benchmarks.realtime import play
-from qwen_asr_streamkit.decoding import Prompt
+from voxstreamkit.decoding import Prompt
 
 
 class ScriptedModel:

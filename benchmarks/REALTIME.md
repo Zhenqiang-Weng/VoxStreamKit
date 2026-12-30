@@ -73,7 +73,7 @@
 3. 汇总这些头最近 6 个预测位置的音频权重，按完整编码窗口求和。在最多 8 秒的重叠区内，选覆盖区内 90% 权重的最短连续后缀，最少保留最新 4 秒。若区内不足总音频权重的一半、近期音频权重过弱、没有可用头、文本不足 6 个 token 或生成被截断，则保留全部 8 秒。阈值是这次试验的工程选择。
 4. 两层仅用于选出一个公共切点。所有层的旧 KV 和旧概率缓存都清空，下一轮用保留的音频投影、当前新音频和对应文字前缀重新预填充。已确认的转写仍保存在上层，模型内部只带回与重叠区匹配的前缀，未确认尾部继续解码。文本切点仍由窗口边界的临时字数估算并避开 UTF-8 不完整字符，注意力没有提供准确的逐词时间戳。
 
-[权重选择](../src/qwen_asr_streamkit/handoff.py) · [窗口交接](../src/qwen_asr_streamkit/stream.py) · [MLX](../src/qwen_asr_streamkit/backends/mlx_backend.py) · [Torch](../src/qwen_asr_streamkit/backends/torch_backend.py)
+[权重选择](../src/voxstreamkit/handoff.py) · [窗口交接](../src/voxstreamkit/stream.py) · [MLX](../src/voxstreamkit/backends/mlx_backend.py) · [Torch](../src/voxstreamkit/backends/torch_backend.py)
 
 ### 实测变化
 

@@ -9,8 +9,8 @@ from time import perf_counter
 
 import numpy as np
 
-from qwen_asr_streamkit import Stream, load_backend
-from qwen_asr_streamkit.server import DEFAULT_CONFIG
+from voxstreamkit import Stream, load_backend
+from voxstreamkit.server import DEFAULT_CONFIG
 
 from .kv_slots import _recording, replay
 

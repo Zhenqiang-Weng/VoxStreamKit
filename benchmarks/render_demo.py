@@ -131,9 +131,9 @@ def background(source, duration):
     for i, height in enumerate([12, 29, 52, 23, 39, 17]):
         left = 76 + 10 * i
         draw.rounded_rectangle((left, 73 - height // 2, left + 5, 73 + height // 2), 3, fill=MINT)
-    label(draw, (153, 73), "Qwen ASR StreamKit", 37, WHITE, "heavy")
+    label(draw, (153, 73), "VoxStreamKit", 37, WHITE, "heavy")
     draw.line((555, 53, 555, 93), fill=BORDER, width=2)
-    label(draw, (584, 75), "Qwen3-ASR 0.6B   /   M4   /   MLX INT8", 24, MUTED, "latin")
+    label(draw, (584, 75), "Apple M4   /   MLX INT8", 24, MUTED, "latin")
     label(draw, (1522, 75), f"/ {stamp(math.ceil(duration))}", 30, FAINT, "mono", "rm")
 
     draw.rounded_rectangle((70, 138, 1530, 574), radius=28, fill=PANEL, outline=BORDER, width=2)
@@ -385,7 +385,7 @@ def encode(args, log, path, playback):
         "aresample=48000,apad",
         "-shortest",
         "-metadata",
-        "title=Qwen ASR StreamKit • M4 流式识别实测",
+        "title=VoxStreamKit • M4 流式识别实测",
         "-metadata",
         f"comment={attribution}",
         "-movflags",

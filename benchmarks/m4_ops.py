@@ -10,8 +10,8 @@ from types import SimpleNamespace
 import mlx.core as mx
 import numpy as np
 
-from qwen_asr_streamkit import load_backend
-from qwen_asr_streamkit.backends.mlx_m4 import Layout
+from voxstreamkit import load_backend
+from voxstreamkit.backends.mlx_m4 import Layout
 
 OUT = Path(__file__).parent / "results" / "m4-fusion" / "operators.json"
 
@@ -89,7 +89,7 @@ def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--model", default=os.getenv("QWEN_ASR_STREAMKIT_MODEL", "models/Qwen3-ASR-0.6B-hf")
+        "--model", default=os.getenv("VOXSTREAMKIT_MODEL", "models/Qwen3-ASR-0.6B-hf")
     )
     parser.add_argument("--out", type=Path, default=OUT)
     parser.add_argument("--repeats", type=int, default=30)

@@ -1,27 +1,28 @@
-# Qwen ASR StreamKit 多路实时 API
+# VoxStreamKit 多路实时 API
 
-一个服务进程加载一份本地 Qwen3-ASR-0.6B-hf 权重，同时处理多路录音。每条连接独立开始、确认文字和结束。
+一个服务进程共享本地识别权重，同时处理多路录音。每条连接独立开始、确认文字和结束。
 
 | 使用场景 | 输入 | 输出 |
 | --- | --- | --- |
 | 麦克风、通话、实时字幕 | [WebSocket](#websocket-流式转写) 持续发送 PCM | 边录边返回 JSON 事件 |
 | 已有录音，想先看到部分结果 | [HTTP](#http-文件转写) 上传 WAV，表单传 `stream=true` | 上传完成后逐轮返回 SSE 事件 |
 | 只需要全文 | HTTP 上传 WAV，省略 `stream` | 完成后一次返回 JSON |
+| [双语字幕](#本地双语字幕) | `POST /v1/text/translations` 提交一段已确认文字和目标语言 | 单段译文与服务端耗时 |
 
 ## 启动与试跑
 
-在项目根目录运行，权重准备见[首页](README.md#快速试跑)。已下载到外盘的权重可以通过 `--model` 或环境变量 `QWEN_ASR_STREAMKIT_MODEL` 指定。
+在项目根目录运行，权重准备见[首页](README.md#快速试跑)。已下载到外盘的权重可以通过 `--model` 或环境变量 `VOXSTREAMKIT_MODEL` 指定。
 
 使用 MLX INT8 时，可以[预先转换权重](GUIDE.md#mlx-int8-预处理)，再用 `--model models/Qwen3-ASR-0.6B-mlx-int8` 指向导出目录。服务就绪后，`/health` 中的 `mlx_prepacked` 为 `true` 表示已加载预处理权重。该选项与 M4 算子融合相互独立。
 
 ~~~bash
 # Apple Silicon
 uv sync --locked --python 3.12 --extra api --extra mlx
-.venv/bin/qwen-asr-streamkit serve --backend mlx --mlx-bits 8
+.venv/bin/voxstreamkit serve --backend mlx --mlx-bits 8
 
 # PyTorch 用户改用以下两条
 # uv sync --locked --python 3.12 --extra api --extra torch
-# .venv/bin/qwen-asr-streamkit serve --backend torch --device auto
+# .venv/bin/voxstreamkit serve --backend torch --device auto
 ~~~
 
 服务加载并预热后，在另一个终端访问 [HTTP 接口文档](http://127.0.0.1:8000/docs)。默认只监听本机，未提供身份认证和 TLS。需要远程接入时请配置带访问控制的反向代理，支持 WebSocket 升级并限制上传大小。一个设备上先使用单进程，多个 worker 会各自加载权重并划分队列。
@@ -42,6 +43,46 @@ curl -fsS -F file=@examples/fleurs-cmn.wav http://127.0.0.1:8000/v1/audio/transc
 - **上传音频** 支持选择或拖放一个浏览器能解码的文件，例如 WAV、MP3 或 M4A。页面在本机解码、混合声道并重采样，再上传 WAV，通过 SSE 接收结果。原文件上限为 128 MiB，转换后的文件受服务端 `--max-upload-mib` 限制，默认 32 MiB。
 
 深色文字包括已定稿的段落和当前段的稳定前缀。紫色虚线标出的预览会随新结果更新。复制和下载只取已确认文字。开始新任务会清空上次结果，需留存时请先下载。
+
+### 本地双语字幕
+
+此功能需要 VoxStreamKit v0.7.0 或更高版本、Apple Silicon 和 `api`、`mlx` 两组依赖。语音仍由 Qwen3-ASR-0.6B 识别。翻译使用独立的 [HY-MT1.5-1.8B](https://huggingface.co/tencent/HY-MT1.5-1.8B) [MLX 4 位权重](https://huggingface.co/mlx-community/HY-MT1.5-1.8B-4bit)，下载约 961 MiB 的模型文件及配套配置。权重目录可以改成外盘路径。服务运行时只读取本地模型。
+
+~~~bash
+uv sync --locked --python 3.12 --extra api --extra mlx
+MT_MODEL=models/HY-MT1.5-1.8B-4bit
+.venv/bin/hf download mlx-community/HY-MT1.5-1.8B-4bit \
+  --revision f6911967a04cfbeb2246a164fe1af5da2cc093ad \
+  --include '*.json' --include '*.safetensors' --include '*.jinja' \
+  --local-dir "$MT_MODEL"
+.venv/bin/voxstreamkit serve --backend mlx --m4-ring \
+  --preview-cache --fast-rollover --batch-wait-ms 1 --latency-guard adaptive \
+  --translation-model "$MT_MODEL" --m4-translation
+~~~
+
+打开[演示页](http://127.0.0.1:8000/)，点击「播放示例」或使用麦克风、上传文件。中文原文默认译成英语，也可选日语、韩语、法语、德语或西班牙语。选择「仅原文」会停止发起翻译请求。省略两个翻译参数即可只加载识别模型。
+
+- 网页只提交已定稿的文字和当前段的 `stable_text`。紫色预览留在原文栏。短于 4 个字符的未完句会等待下文，遇到句末标点或收到 `done` 时立即处理。长句从第 48 个字符开始寻找分隔符，最迟在第 96 个字符处切开。
+- 切换语言时，先译最新的可用句子。网页每次只发一个请求，完成后优先处理新增原文，空闲时从近到远补齐历史。已开始的单段回补可以先跑完。「历史待补」显示缺少的段数。缺口用省略号隔开，补齐后才允许复制或下载整篇译文。
+- 切回同一语言时，网页只恢复本次会话内原文范围和文字都匹配的译文。清空或开始新任务会丢弃缓存。切换时取消旧请求，翻译进程检测到断开后会在解码步骤之间停止，迟到的结果不会覆盖新语言。失败的段落可以单独重试。
+- `--m4-translation` 仅用于 M4 上的 4 位仿射量化翻译权重（每组 64 个值），其他 Apple Silicon 可省略此参数并改用对应的识别配置。翻译端合并 Q/K/V 和门控、上投影。网页为增长中的未完句提供同语言暂译作为候选，后端根据新原文每组最多核对 6 个 token，遇到分歧就裁掉未接受的 KV 并续写。每个请求都重新编码原文。批量计算的舍入可能改变暂译，网页定稿时不带候选重新解码。
+- 「本次翻译」从网页发出该段请求计到收到译文。它不包含等待原文确认的时间。下方的首字、每轮耗时和 CSV 只统计语音识别。翻译进程与识别进程共享 GPU 和统一内存，开启双语时请单独评估系统负载。
+
+#### 文本翻译接口
+
+用 `GET /health` 中的 `translation_targets` 获取可用目标语言代码和显示名。未启用时返回空对象。源语言跟随 `serve --language`，不会出现在目标列表中。
+
+~~~bash
+curl -fsS http://127.0.0.1:8000/v1/text/translations \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"这并不是告别，我们明天还会再见。","target_language":"en"}'
+~~~
+
+当 `GET /health` 返回 `m4_translation: true` 时，可以为未完句额外传入 `draft`，内容是上一次暂译，最多 768 个字符。切换目标语言和定稿时请省略该字段。普通翻译路径会忽略候选。
+
+一次请求返回一个 JSON 对象，`text` 是译文，`target_language` 是目标语言代码，`elapsed_ms` 包含服务端排队和生成时间。接口不保存会话，客户端需自行合并或替换未完句。WebSocket 和 SSE 的识别事件格式不变。
+
+请求体上限为 4096 字节。空白、超过 120 个字符的文字或不支持的目标语言会返回 422。服务未启用、推理失败或翻译队列已满时返回 503。队列容量与 `--max-sessions` 取值相同，独立于音频会话名额。排满时响应带 `Retry-After: 1`。
 
 ### 延迟与每轮耗时
 
@@ -68,14 +109,14 @@ python examples/stream_client.py --mic
 
 [示例](examples/stream_client.py)中 `〔〕` 内是可修改的预览，外面是已经确认的文字。每行开头的时间表示服务端收到的累计音频位置。首条预览可能为空或后续被修改。
 
-将自己的异步音频源传给 [`stream_pcm`](src/qwen_asr_streamkit/client.py) 即可双向收发。每次产出一包 16 kHz 单声道 PCM16LE 字节，推荐每 20 ms 产生 640 字节。无需 WAV 头。客户端会拆分超过 32000 字节的包，结束时自动发送 `finish`。
+将自己的异步音频源传给 [`stream_pcm`](src/voxstreamkit/client.py) 即可双向收发。每次产出一包 16 kHz 单声道 PCM16LE 字节，推荐每 20 ms 产生 640 字节。无需 WAV 头。客户端会拆分超过 32000 字节的包，结束时自动发送 `finish`。
 
 ~~~python
 import asyncio
 from contextlib import aclosing
 
 from examples.stream_client import playback
-from qwen_asr_streamkit.client import stream_pcm
+from voxstreamkit.client import stream_pcm
 
 async def recognize(packets):
     url = "ws://127.0.0.1:8000/v1/audio/stream"
@@ -98,7 +139,7 @@ asyncio.run(recognize(playback("examples/fleurs-cmn.wav")))
 需要同时接入多路时，可以启用只用于预览的音频及文本 KV 缓存。下面的命令与[优化后的并发实测](benchmarks/M4.md)和[四路 10 分钟随机进出压测](benchmarks/SOAK.md)配置一致。
 
 ~~~bash
-.venv/bin/qwen-asr-streamkit serve --backend mlx --mlx-bits 8 \
+.venv/bin/voxstreamkit serve --backend mlx --mlx-bits 8 \
   --preview-cache --batch-wait-ms 1 --max-batch-size 4
 ~~~
 
@@ -111,7 +152,7 @@ asyncio.run(recognize(playback("examples/fleurs-cmn.wav")))
 M4 上的四路实时服务可在启动时开启 `--fast-rollover`，默认关闭。下面的配置与[十分钟实测](benchmarks/ROLLOVER.md)一致。
 
 ~~~bash
-qwen-asr-streamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
+voxstreamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
   --m4-compact --preview-cache --fast-rollover --batch-wait-ms 1 --max-batch-size 4
 ~~~
 
@@ -128,7 +169,7 @@ qwen-asr-streamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
 下面的开关用于排查多路实时输入的长尾延迟，默认全部关闭。M4 上可用[四路回放报告](benchmarks/TAIL_LATENCY.md)里的配置复测。
 
 ~~~bash
-qwen-asr-streamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
+voxstreamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
   --m4-compact --preview-cache --fast-rollover --batch-wait-ms 1 --max-batch-size 4 \
   --latency-guard adaptive --mlx-wired-mib 1536 --trace-latency
 ~~~
@@ -161,7 +202,7 @@ qwen-asr-streamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
 ### M4 环形 KV 与短续写优先级
 
 ~~~bash
-qwen-asr-streamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
+voxstreamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
   --m4-ring --preview-cache --fast-rollover --batch-wait-ms 1 --max-batch-size 4 \
   --latency-guard adaptive --mlx-wired-mib 1536 --trace-latency
 ~~~
@@ -199,7 +240,7 @@ qwen-asr-streamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
 在 Apple M4 系列上使用 Qwen3-ASR-0.6B-hf 和 MLX INT8 时，可以追加 `--m4-fusion`。它合并解码器的 QKV 和前馈投影，用自定义 Metal 内核处理归一化、位置旋转和预览 KV 插入。该选项与 `--preview-cache` 分开控制，保持原有的预览与确认间隔。
 
 ~~~bash
-.venv/bin/qwen-asr-streamkit serve --backend mlx --mlx-bits 8 \
+.venv/bin/voxstreamkit serve --backend mlx --mlx-bits 8 \
   --m4-fusion --preview-cache --batch-wait-ms 1 --max-batch-size 4
 ~~~
 
@@ -210,7 +251,7 @@ qwen-asr-streamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
 使用 `--m4-int8-tiles` 可同时开启上述融合和分块矩阵乘。服务启动时在内存中重排权重，原始模型文件保持不变。Python 调用使用 `load_backend(path, backend="mlx", mlx_bits=8, m4_int8_tiles=True)`。
 
 ~~~bash
-qwen-asr-streamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
+voxstreamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
   --m4-int8-tiles --preview-cache --batch-wait-ms 1 --max-batch-size 4
 ~~~
 
@@ -221,7 +262,7 @@ qwen-asr-streamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
 下列三个开关相互独立，默认关闭。只需降低内存时可以单独使用 `--m4-compact`。普通话字幕如果需要显示阿拉伯数字，可用以下组合。
 
 ~~~bash
-qwen-asr-streamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
+voxstreamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
   --m4-compact --sentence-guard --zh-numbers \
   --preview-cache --batch-wait-ms 1 --max-batch-size 4
 ~~~
@@ -292,12 +333,12 @@ data: {"type":"partial","segment":0,"end_ms":2000,"text":"这。","stable_text":
 
 ## 动态批量解码
 
-[调度器](src/qwen_asr_streamkit/batching.py)在每次语言模型前向计算前重新选取已就绪的流。比如 A 正在续写，B 刚到一块音频，两者可以进入同一次前向。若 B 先生成结束符，它会立即返回该块结果并等待下一包，A 继续生成。此时新到的 C 可以加入下一批。尚未完成的流通常排回队尾。默认和 `strict` 模式下，若续写已耗去本轮 65% 的时间预算，且有新音频准备加入，调度器允许最多连续两步优先处理快超时的续写，随后恢复轮转。取消后移除排队任务，已经提交给设备的计算允许结束，丢弃该路结果。
+[调度器](src/voxstreamkit/batching.py)在每次语言模型前向计算前重新选取已就绪的流。比如 A 正在续写，B 刚到一块音频，两者可以进入同一次前向。若 B 先生成结束符，它会立即返回该块结果并等待下一包，A 继续生成。此时新到的 C 可以加入下一批。尚未完成的流通常排回队尾。默认和 `strict` 模式下，若续写已耗去本轮 65% 的时间预算，且有新音频准备加入，调度器允许最多连续两步优先处理快超时的续写，随后恢复轮转。取消后移除排队任务，已经提交给设备的计算允许结束，丢弃该路结果。
 
 - 仅当 `--m4-experimental` 与 `--latency-guard adaptive` 同时启用时，在本轮已耗时达到块间隔的 35% 或到达换窗前后两轮时，允许优先续写至多 5 步。若有新音频已经等待了块间隔的 40%，或新输入是换窗首轮，就恢复普通合批。200 ms 的块对应 70 ms 和 80 ms 两个阈值，正在执行的批次不会被中断。
 - 模型由一个专用线程加载和调用。每路独立持有编码器状态、语言模型 KV、草稿、已确认文字和候选历史。MLX 会合并不同长度音频的编码器矩阵计算，注意力仍按录音隔离。语言模型批量执行预填充、草稿验证和逐 token 续写。
-- [MLX](src/qwen_asr_streamkit/backends/mlx_backend.py) 把本次各路有效 token 拼在一起做线性投影和前馈计算。每层按流分开应用旋转位置编码与因果注意力，直接写入各自缓存，避免把单个续写 token 补到最长输入长度。
-- [PyTorch](src/qwen_asr_streamkit/backends/torch_backend.py) 对历史左补齐、输入右补齐，通过独立的位置索引和掩码隔离各路，只写回有效 KV。MLX、MPS、CPU 有真实权重测试，CUDA 尚未实测。
+- [MLX](src/voxstreamkit/backends/mlx_backend.py) 把本次各路有效 token 拼在一起做线性投影和前馈计算。每层按流分开应用旋转位置编码与因果注意力，直接写入各自缓存，避免把单个续写 token 补到最长输入长度。
+- [PyTorch](src/voxstreamkit/backends/torch_backend.py) 对历史左补齐、输入右补齐，通过独立的位置索引和掩码隔离各路，只写回有效 KV。MLX、MPS、CPU 有真实权重测试，CUDA 尚未实测。
 - 服务默认每 200 ms 预览，每 1000 ms 检查能否确认，保留 4 个可回退 token，批量验证最多 8 个草稿 token。编码窗口 4 秒，上下文 24 秒，换窗保留最近 8 秒。候选融合默认关闭，可用 `--fusion-rounds` 或每路参数单独设置。
 
 | 启动参数 | 默认 | 用途 |
@@ -375,8 +416,8 @@ uv sync --locked --extra api --extra dev --extra mlx --extra torch
 .venv/bin/python -m pytest -q
 # 网页计时、事件处理和音频转换测试，使用 Node.js 20 或更高版本
 node --test tests/web.test.mjs
-QWEN_ASR_STREAMKIT_TEST_DEVICES=mlx,mps,cpu \
-QWEN_ASR_STREAMKIT_TEST_WAV=examples/fleurs-cmn.wav \
+VOXSTREAMKIT_TEST_DEVICES=mlx,mps,cpu \
+VOXSTREAMKIT_TEST_WAV=examples/fleurs-cmn.wav \
   .venv/bin/python -m pytest tests/test_model.py -q -k real_continuous_batch
 ~~~
 
