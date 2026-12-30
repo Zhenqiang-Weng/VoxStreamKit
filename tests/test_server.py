@@ -1,4 +1,5 @@
 import io
+import json
 import tomllib
 import wave
 from dataclasses import replace
@@ -40,7 +41,8 @@ def test_openapi_matches_package_version(echo):
     with client(echo) as api:
         assert api.get("/docs").status_code == 200
         schema = api.get("/openapi.json").json()
-        assert HTTP in schema["paths"]
+        content = schema["paths"][HTTP]["post"]["responses"]["200"]["content"]
+        assert "text/event-stream" in content and "application/json" in content
         assert schema["info"]["version"] == tomllib.loads(project.read_text())["project"]["version"]
 
 
@@ -58,6 +60,73 @@ def test_wav_and_segment_finalization(echo):
         health = api.get("/health").json()
         assert health["active_sessions"] == 0 and health["backend"] == "echo"
         assert health["forward_batches"] == {"1": 6}
+
+
+def sse_events(response):
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.headers["x-accel-buffering"] == "no"
+    assert response.text.endswith("\n\n")
+    events = []
+    for frame in response.text[:-2].split("\n\n"):
+        name, payload = frame.split("\n")
+        message = json.loads(payload.removeprefix("data: "))
+        assert name == f"event: {message['type']}"
+        events.append(message)
+    return events
+
+
+def test_streaming_upload_matches_socket_and_json_across_segments(echo):
+    config = StreamConfig(chunk_ms=200, segment_ms=400)
+    echo.decode = lambda ids: "甲\n乙" if ids else ""
+    files = {"file": ("sample.wav", wav(7200))}
+    with client(echo, config=config, max_sessions=1) as api:
+        events = sse_events(api.post(HTTP, files=files, data={"stream": "true"}))
+        assert [e["type"] for e in events] == ["ready", "partial", "final", "final", "done"]
+        assert [e["end_ms"] for e in events[1:-1]] == [200, 400, 450]
+        assert events[-1] == dict(type="done", segments=2, duration_ms=450, limit_hit=False)
+        assert api.get("/health").json()["active_sessions"] == 0
+        with api.websocket_connect(WS) as ws:
+            ws.send_bytes(pcm(length=7200))
+            ws.send_json({"type": "finish"})
+            for expected in events:
+                actual = ws.receive_json()
+                expected.pop("compute_ms", None)
+                actual.pop("compute_ms", None)
+                assert actual == expected
+        result = api.post(HTTP, files=files, data={"stream": "false"}).json()
+        assert result["text"] == "".join(e["text"] for e in events if e["type"] == "final")
+        assert result["text"] == "甲\n乙甲\n乙"
+
+
+def test_sse_validation_and_capacity_happen_before_streaming(echo):
+    with client(echo, max_sessions=1) as api:
+        data = {"stream": "true"}
+        files = {"file": wav()}
+        assert api.post(HTTP, files={"file": b"invalid"}, data=data).status_code == 422
+        assert api.post(HTTP, files=files, data={"stream": "invalid"}).status_code == 422
+        invalid = api.post(HTTP, files=files, data={**data, "fusion_rounds": 2})
+        assert invalid.status_code == 422
+        with api.websocket_connect(WS) as ws:
+            assert ws.receive_json()["type"] == "ready"
+            busy = api.post(HTTP, files=files, data=data)
+            assert busy.status_code == 503 and busy.headers["retry-after"] == "1"
+            ws.send_json({"type": "cancel"})
+            assert ws.receive_json()["type"] == "cancelled"
+        assert api.get("/health").json()["active_sessions"] == 0
+        assert not echo.inputs
+
+
+def test_sse_inference_error_ends_stream_and_releases_slot(echo):
+    def fail(*args):
+        raise ValueError("private model details")
+
+    echo.forward = fail
+    with client(echo, max_sessions=1) as api:
+        events = sse_events(api.post(HTTP, files={"file": wav()}, data={"stream": "true"}))
+        assert [e["type"] for e in events] == ["ready", "error"]
+        assert events[-1]["detail"] == "Recognition failed"
+        assert api.get("/health").json()["active_sessions"] == 0
 
 
 def test_m4_fusion_is_explicit_and_selects_int8(echo, monkeypatch):

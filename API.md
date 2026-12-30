@@ -1,6 +1,12 @@
 # Qwen ASR StreamKit 多路实时 API
 
-一个服务进程加载一份本地 Qwen3-ASR-0.6B-hf 权重，同时接收 WebSocket 音频和 HTTP 文件。每条 WebSocket 连接对应一路录音，连接之间可独立开始和结束。
+一个服务进程加载一份本地 Qwen3-ASR-0.6B-hf 权重，同时处理多路录音。每条连接独立开始、确认文字和结束。
+
+| 使用场景 | 输入 | 输出 |
+| --- | --- | --- |
+| 麦克风、通话、实时字幕 | [WebSocket](#websocket-流式转写) 持续发送 PCM | 边录边返回 JSON 事件 |
+| 已有录音，想先看到部分结果 | [HTTP](#http-文件转写) 上传 WAV，表单传 `stream=true` | 上传完成后逐轮返回 SSE 事件 |
+| 只需要全文 | HTTP 上传 WAV，省略 `stream` | 完成后一次返回 JSON |
 
 ## 启动与试跑
 
@@ -23,10 +29,47 @@ uv sync --locked --python 3.12 --extra api --extra mlx
 ~~~bash
 curl -fsS http://127.0.0.1:8000/health
 .venv/bin/python examples/stream_client.py examples/fleurs-cmn.wav
+curl -fsSN -F stream=true -F file=@examples/fleurs-cmn.wav http://127.0.0.1:8000/v1/audio/transcriptions
 curl -fsS -F file=@examples/fleurs-cmn.wav http://127.0.0.1:8000/v1/audio/transcriptions
 ~~~
 
-[客户端示例](examples/stream_client.py)每 20 ms 发送一包，同时接收结果。方括号内是可能修改的预览。多开几个客户端即可试验随时接入和退出。
+## Python 实时客户端
+
+服务端安装的 `api` 依赖已经包含 WebSocket 客户端。只运行客户端的机器可在项目根目录安装 `python -m pip install '.[client]'`，需要麦克风时改用 `'.[client,mic]'`。客户端无需下载模型，也无需安装 MLX 或 PyTorch。
+
+~~~bash
+# 原速回放，每 20 ms 发送一包。将地址换成自己的服务即可
+python examples/stream_client.py examples/fleurs-cmn.wav --url ws://127.0.0.1:8000/v1/audio/stream
+# 实时录音，按 Ctrl+C 停止采集并等待终稿
+python examples/stream_client.py --mic
+~~~
+
+[示例](examples/stream_client.py)中 `〔〕` 内是可修改的预览，外面是已经确认的文字。每行开头的时间表示服务端收到的累计音频位置。首条预览可能为空或后续被修改。
+
+将自己的异步音频源传给 [`stream_pcm`](src/qwen_asr_streamkit/client.py) 即可双向收发。每次产出一包 16 kHz 单声道 PCM16LE 字节，推荐每 20 ms 产生 640 字节。无需 WAV 头。客户端会拆分超过 32000 字节的包，结束时自动发送 `finish`。
+
+~~~python
+import asyncio
+from contextlib import aclosing
+
+from examples.stream_client import playback
+from qwen_asr_streamkit.client import stream_pcm
+
+async def recognize(packets):
+    url = "ws://127.0.0.1:8000/v1/audio/stream"
+    async with aclosing(stream_pcm(packets, url=url)) as events:
+        async for event in events:
+            if event["type"] == "partial":
+                print("预览", event["segment"], event["text"], flush=True)
+            elif event["type"] == "final":
+                print("定稿", event["segment"], event["text"], flush=True)
+            elif event["type"] == "done":
+                print("总时长", event["duration_ms"], "ms")
+
+asyncio.run(recognize(playback("examples/fleurs-cmn.wav")))
+~~~
+
+这里的 `playback` 仅用于复现一次原速输入。接入实时设备时，将它换成自己的异步字节流。正常结束时让音频源自然结束并读到 `done`。如果提前退出，`aclosing` 会关闭连接并取消发送任务，剩余音频会被放弃。服务器的 `error` 事件会转成 `RuntimeError`。多路识别为每个音频源分别调用一次 `stream_pcm`。
 
 ## M4 低延迟设置
 
@@ -112,7 +155,26 @@ qwen-asr-streamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
 
 `POST /v1/audio/transcriptions` 接受 `multipart/form-data`，必填字段 `file` 为单声道 16 kHz PCM16 WAV，可选表单字段 `fusion_rounds` 为 0、3、4 或 5。请求需包含 `Content-Length`。默认文件上限 32 MiB，整个请求另预留 64 KiB 表单开销。缺少长度、超出限制、音频或参数非法分别返回 411、413、422。会话已满返回 503 和 `Retry-After: 1`。
 
-成功返回 `text`、`duration_ms`、`elapsed_ms`、`segments` 和 `limit_hit`。文件按同一流式策略逐块尽快处理，`text` 只拼接定稿段。`elapsed_ms` 包含调度和推理，不含上传与 WAV 解析。文件和 WebSocket 共享容量，压测时应计入文件请求占用的算力。
+默认或表单指定 `stream=false` 时返回 `text`、`duration_ms`、`elapsed_ms`、`segments` 和 `limit_hit`。文件按同一流式策略逐块尽快处理，`text` 只拼接定稿段。`elapsed_ms` 包含调度和推理，不含上传与 WAV 解析。文件和 WebSocket 共享容量，压测时应计入文件请求占用的算力。
+
+### SSE 逐轮返回
+
+把 `stream=true` 放入表单，使用 `curl -N` 关闭客户端输出缓冲。服务收到并校验完整 WAV 后立即发出 `ready`，随后尽快解码。每 200 ms 输入音频对应一次预览机会，实际发送速度取决于推理耗时。
+
+~~~bash
+curl -fsSN -F file=@examples/fleurs-cmn.wav -F stream=true \
+  http://127.0.0.1:8000/v1/audio/transcriptions
+~~~
+
+响应类型为 `text/event-stream`。每个事件以空行分隔，`event` 是事件名，`data` 是与 WebSocket 同结构的单行 JSON。使用 POST 时可通过流式 HTTP 客户端逐行解析。
+
+~~~text
+event: partial
+data: {"type":"partial","segment":0,"end_ms":2000,"text":"这。","stable_text":"","final":false,"compute_ms":38.4,"limit_hit":false}
+
+~~~
+
+同一个 `segment` 只保留最新预览，按顺序拼接所有 `final.text` 得到全文。`done` 表示完整结束。音频格式或容量错误在开始流式响应前返回对应的 HTTP 状态码。开始后如果推理失败，最后一条事件为 `error`。连接提前断开时会释放会话，未收到 `done` 的结果应视为不完整。
 
 ## 动态批量解码
 

@@ -23,7 +23,7 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from . import __version__
@@ -126,45 +126,92 @@ async def _receive(ws, queue, chunk_bytes, timeout):
         finishing = True
 
 
+async def _socket_chunks(queue):
+    while (data := await queue.get()) is not None:
+        yield np.frombuffer(data, dtype="<i2")
+
+
+async def _file_chunks(pcm, config, request=None):
+    chunk = config.chunk_ms * SAMPLE_RATE // 1000
+    for offset in range(0, len(pcm), chunk):
+        # StreamingResponse monitors disconnects itself. Only poll for plain JSON.
+        if request is not None and await request.is_disconnected():
+            raise HTTPException(499, "Disconnected")
+        yield pcm[offset : offset + chunk]
+
+
+async def _decode(session, chunks):
+    async for pcm in chunks:
+        for event in await session.feed(pcm):
+            yield event
+    for event in await session.finish():
+        yield event
+
+
+def _ready(session, language):
+    return dict(type="ready", language=language, **_format(session.config))
+
+
+async def _updates(session, chunks):
+    segments = 0
+    duration_ms = 0.0
+    capped = False
+    async for e in _decode(session, chunks):
+        segments += int(e.final)
+        duration_ms = e.end_ms
+        limit_hit = bool(e.stats and e.stats.limit_hit)
+        capped |= limit_hit
+        yield dict(
+            type="final" if e.final else "partial",
+            segment=e.segment,
+            end_ms=e.end_ms,
+            text=e.text,
+            stable_text=e.stable_text,
+            final=e.final,
+            compute_ms=e.stats.compute_ms if e.stats else None,
+            limit_hit=limit_hit,
+        )
+    yield dict(type="done", duration_ms=duration_ms, segments=segments, limit_hit=capped)
+
+
 async def _send(ws, queue, session, timeout):
-    async def send(message):
+    async for message in _updates(session, _socket_chunks(queue)):
         async with asyncio.timeout(timeout):
             await ws.send_json(message)
 
-    segments = samples = 0
-    capped = False
-    while True:
-        data = await queue.get()
-        if data is None:
-            events = await session.finish()
-        else:
-            samples += len(data) // 2
-            events = await session.feed(np.frombuffer(data, dtype="<i2"))
-        for e in events:
-            segments += int(e.final)
-            capped |= bool(e.stats and e.stats.limit_hit)
-            await send(
-                dict(
-                    type="final" if e.final else "partial",
-                    segment=e.segment,
-                    end_ms=e.end_ms,
-                    text=e.text,
-                    stable_text=e.stable_text,
-                    final=e.final,
-                    compute_ms=e.stats.compute_ms if e.stats else None,
-                    limit_hit=bool(e.stats and e.stats.limit_hit),
-                )
-            )
-        if data is None:
-            await send(
-                dict(
-                    type="done",
-                    duration_ms=samples * 1000 / SAMPLE_RATE,
-                    segments=segments,
-                    limit_hit=capped,
-                )
-            )
-            return
+
+def _sse(message):
+    data = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
+    return f"event: {message['type']}\ndata: {data}\n\n"
+
+
+class _FileStream(StreamingResponse):
+    """Own the admission slot until the response ends, even if the first send fails."""
+
+    def __init__(self, session, pcm, language):
+        self.session = session
+        super().__init__(
+            self._events(pcm, language),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
+        )
+
+    async def _events(self, pcm, language):
+        yield _sse(_ready(self.session, language))
+        try:
+            chunks = _file_chunks(pcm, self.session.config)
+            async for message in _updates(self.session, chunks):
+                yield _sse(message)
+        except Exception:
+            # Headers have been sent. Report the failure in-band, without a done event.
+            LOG.exception("Streaming file recognition failed")
+            yield _sse(dict(type="error", detail="Recognition failed"))
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.session.close()
 
 
 async def _exchange(ws, session, timeout):
@@ -242,7 +289,7 @@ def create_app(
         version=__version__,
         lifespan=lifespan,
         description=(
-            "Upload mono 16 kHz PCM16 WAV or use WebSocket /v1/audio/stream. "
+            "Upload mono 16 kHz PCM16 WAV (stream=true for SSE) or use WebSocket /v1/audio/stream. "
             "Send binary PCM16LE and then a JSON finish message."
         ),
     )
@@ -273,12 +320,18 @@ def create_app(
             **engine.metrics(),
         )
 
-    @app.post("/v1/audio/transcriptions")
+    @app.post(
+        "/v1/audio/transcriptions",
+        response_model=Transcription,
+        responses={200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}}},
+    )
     async def transcribe(
         request: Request,
         file: UploadFile,
         fusion_rounds: Annotated[int | None, Form(description="0, 3, 4 or 5")] = None,
-    ) -> Transcription:
+        stream: Annotated[bool, Form(description="Stream recognition events as SSE")] = False,
+    ) -> Transcription | StreamingResponse:
+        """Return JSON, or ready, partial, final and done events after upload with stream=true."""
         if file.size is not None and file.size > limit:
             raise HTTPException(413, "Audio too large")
         try:
@@ -287,20 +340,16 @@ def create_app(
             raise HTTPException(503, str(exc), headers={"Retry-After": "1"}) from exc
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+        response = None
         try:
             pcm = await asyncio.to_thread(_read_audio, file.file, limit)
+            if stream:
+                response = _FileStream(session, pcm, language)
+                return response
             start = perf_counter()
-            chunk = config.chunk_ms * SAMPLE_RATE // 1000
             texts = []
             capped = False
-            for offset in range(0, len(pcm), chunk):
-                if await request.is_disconnected():
-                    raise HTTPException(499, "Disconnected")
-                for e in await session.feed(pcm[offset : offset + chunk]):
-                    capped |= bool(e.stats and e.stats.limit_hit)
-                    if e.final:
-                        texts.append(e.text)
-            for e in await session.finish():
+            async for e in _decode(session, _file_chunks(pcm, session.config, request)):
                 capped |= bool(e.stats and e.stats.limit_hit)
                 if e.final:
                     texts.append(e.text)
@@ -312,7 +361,8 @@ def create_app(
                 limit_hit=capped,
             )
         finally:
-            session.close()
+            if response is None:
+                session.close()
 
     @app.websocket("/v1/audio/stream")
     async def stream(ws: WebSocket, fusion_rounds: int | None = None):
@@ -325,7 +375,7 @@ def create_app(
                 session = app.state.engine.open(fusion_rounds)
             except ValueError as exc:
                 raise _InputError(str(exc)) from exc
-            await ws.send_json(dict(type="ready", language=language, **_format(session.config)))
+            await ws.send_json(_ready(session, language))
             if await _exchange(ws, session, idle_timeout) == "cancelled":
                 message = {"type": "cancelled"}
         except WebSocketDisconnect:

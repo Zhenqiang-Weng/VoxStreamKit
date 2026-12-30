@@ -48,19 +48,34 @@ PyTorch 用户将 `--backend mlx --mlx-bits 8` 换成 `--backend torch --device 
 
 ## 多路实时 API
 
-用 `serve` 启动本地 HTTP 和 WebSocket 服务。模型常驻内存，新流可以在其他流解码时加入，每路单独维护音频、已确认文字和 KV 缓存。正常结束、取消或断线都会释放对应的会话。
+麦克风或实时 PCM 用 WebSocket 边发送边接收字幕。已有 WAV 文件可用 HTTP 上传，设置 `stream=true` 后会逐轮返回 SSE 事件。模型常驻服务端，多个连接共享动态批处理，每路单独维护音频、已确认文字和 KV 缓存。
 
 ~~~bash
 uv sync --locked --extra mlx --extra api
 .venv/bin/qwen-asr-streamkit serve --backend mlx
 
-# 另开终端，原速播放示例音频给 WebSocket 服务
+# 另开终端，通过 WebSocket 原速发送示例音频
 .venv/bin/python examples/stream_client.py
-# 或通过 HTTP 上传完整录音
-curl -F file=@examples/fleurs-cmn.wav http://127.0.0.1:8000/v1/audio/transcriptions
+# 麦克风实时识别，启动前在 uv sync 命令中加 --extra mic
+.venv/bin/python examples/stream_client.py --mic
+# HTTP 上传后逐轮收取字幕，省略 -F stream=true 则一次返回 JSON
+curl -N -F stream=true -F file=@examples/fleurs-cmn.wav http://127.0.0.1:8000/v1/audio/transcriptions
 ~~~
 
-服务默认每 200 ms 更新预览，每 1000 ms 检查确认前缀，启用 8 个 token 的句尾批量验证。MLX 服务默认使用 INT8。其他平台把安装命令中的 `mlx` 换为 `torch`，启动时用 `--backend torch`。详见[接口协议、动态批量解码和 M4 并发实测](API.md)。
+在自己的应用里，可将异步 PCM 字节流直接交给 [Python 客户端](src/qwen_asr_streamkit/client.py)。只需在调用端安装 `client` 依赖，无需模型权重。[完整示例和事件说明](API.md#python-实时客户端)
+
+~~~python
+from qwen_asr_streamkit.client import stream_pcm
+
+async def captions(packets):
+    async for event in stream_pcm(packets):
+        if event["type"] in ("partial", "final"):
+            print(event["segment"], event["text"], event["final"])
+~~~
+
+同一段的 `partial` 会反复更新，应替换上一条预览。只把 `final` 追加到终稿。录音结束后继续读取直到 `done`。服务默认每 200 ms 更新预览，每 1000 ms 检查确认前缀，启用 8 个 token 的句尾批量验证。
+
+MLX 服务默认使用 INT8。其他平台把安装命令中的 `mlx` 换为 `torch`，启动时用 `--backend torch`。详见[接口协议、动态批量解码和 M4 并发实测](API.md)。
 
 在 M4 上优先降低并发延迟时，可在启动命令后加 `--preview-cache --batch-wait-ms 1`。该模式只在可修改的预览轮近似复用音频与文字 KV，每秒确认时完整重算当前窗口。详见[M4 四路实测和预览差异](benchmarks/M4.md)及[10 分钟随机进出压测](benchmarks/SOAK.md)。
 
