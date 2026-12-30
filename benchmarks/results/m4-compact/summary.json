@@ -1,0 +1,364 @@
+{
+  "settings": {
+    "chunk_ms": 200,
+    "commit_ms": 1000,
+    "max_batch_size": 4,
+    "batch_wait_ms": 1,
+    "preview_cache": true,
+    "draft_tokens": 8,
+    "rollback_tokens": 4,
+    "fusion_rounds": 0,
+    "language": "zh",
+    "active_sessions": 0,
+    "mlx_prepacked": true,
+    "zh_numbers": false
+  },
+  "inputs": [
+    [
+      "fleurs",
+      0
+    ],
+    [
+      "fleurs2",
+      0
+    ],
+    [
+      "fleurs3",
+      1
+    ],
+    [
+      "fleurs",
+      7
+    ]
+  ],
+  "sentence_guard": [
+    false,
+    true
+  ],
+  "audio_s": [
+    32.52,
+    36.52,
+    30.86,
+    29.92
+  ],
+  "pairs": [
+    {
+      "stagger_ms": 1333,
+      "changed_preview": 54,
+      "changed_confirm": 15,
+      "final_edits": 2
+    },
+    {
+      "stagger_ms": 1333,
+      "changed_preview": 54,
+      "changed_confirm": 15,
+      "final_edits": 2
+    },
+    {
+      "stagger_ms": 1000,
+      "changed_preview": 53,
+      "changed_confirm": 14,
+      "final_edits": 2
+    },
+    {
+      "stagger_ms": 1000,
+      "changed_preview": 53,
+      "changed_confirm": 14,
+      "final_edits": 2
+    }
+  ],
+  "groups": {
+    "1333": {
+      "mlx/metal/int8+m4-fused+tiles": {
+        "updates": 1294,
+        "p50_ms": 51.22,
+        "p95_ms": 123.12,
+        "p99_ms": 158.88,
+        "max_ms": 281.09,
+        "late": 2,
+        "late_pct": 0.155,
+        "preview": {
+          "updates": 1040,
+          "p50_ms": 47.24,
+          "p95_ms": 109.43,
+          "p99_ms": 157.78,
+          "max_ms": 281.09,
+          "late": 2,
+          "late_pct": 0.192
+        },
+        "confirm": {
+          "updates": 254,
+          "p50_ms": 70.41,
+          "p95_ms": 143.1,
+          "p99_ms": 157.95,
+          "max_ms": 193.58,
+          "late": 0,
+          "late_pct": 0.0
+        },
+        "rollover": {
+          "updates": 8,
+          "p50_ms": 157.26,
+          "p95_ms": 206.43,
+          "p99_ms": 224.57,
+          "max_ms": 229.11,
+          "late": 1,
+          "late_pct": 12.5
+        },
+        "chars": 864,
+        "errors": 140,
+        "display_errors": 110,
+        "display_cer_pct": 12.731,
+        "vector_batches": 0,
+        "tiled_batches": 1007,
+        "forward_batches": 2233,
+        "cer_pct": 16.204,
+        "peak_mib": 2160.78,
+        "four_active": {
+          "updates": 1134,
+          "p50_ms": 51.93,
+          "p95_ms": 125.24,
+          "p99_ms": 159.1,
+          "max_ms": 229.11,
+          "late": 1,
+          "late_pct": 0.088,
+          "preview": {
+            "updates": 908,
+            "p50_ms": 47.98,
+            "p95_ms": 110.2,
+            "p99_ms": 158.97,
+            "max_ms": 229.11,
+            "late": 1,
+            "late_pct": 0.11
+          },
+          "confirm": {
+            "updates": 226,
+            "p50_ms": 72.5,
+            "p95_ms": 144.32,
+            "p99_ms": 158.43,
+            "max_ms": 193.58,
+            "late": 0,
+            "late_pct": 0.0
+          }
+        }
+      },
+      "mlx/metal/int8+m4-fused+tiles+compact": {
+        "updates": 1294,
+        "p50_ms": 52.14,
+        "p95_ms": 130.06,
+        "p99_ms": 209.66,
+        "max_ms": 296.71,
+        "late": 17,
+        "late_pct": 1.314,
+        "preview": {
+          "updates": 1040,
+          "p50_ms": 48.02,
+          "p95_ms": 124.05,
+          "p99_ms": 214.57,
+          "max_ms": 296.71,
+          "late": 14,
+          "late_pct": 1.346
+        },
+        "confirm": {
+          "updates": 254,
+          "p50_ms": 74.23,
+          "p95_ms": 142.45,
+          "p99_ms": 196.89,
+          "max_ms": 215.05,
+          "late": 3,
+          "late_pct": 1.181
+        },
+        "rollover": {
+          "updates": 8,
+          "p50_ms": 157.91,
+          "p95_ms": 270.4,
+          "p99_ms": 291.45,
+          "max_ms": 296.71,
+          "late": 2,
+          "late_pct": 25.0
+        },
+        "chars": 864,
+        "errors": 136,
+        "display_errors": 106,
+        "display_cer_pct": 12.269,
+        "vector_batches": 1182,
+        "tiled_batches": 1024,
+        "forward_batches": 2206,
+        "cer_pct": 15.741,
+        "peak_mib": 1708.41,
+        "four_active": {
+          "updates": 1134,
+          "p50_ms": 53.32,
+          "p95_ms": 132.59,
+          "p99_ms": 209.5,
+          "max_ms": 296.71,
+          "late": 15,
+          "late_pct": 1.323,
+          "preview": {
+            "updates": 908,
+            "p50_ms": 48.91,
+            "p95_ms": 127.4,
+            "p99_ms": 210.58,
+            "max_ms": 296.71,
+            "late": 12,
+            "late_pct": 1.322
+          },
+          "confirm": {
+            "updates": 226,
+            "p50_ms": 75.81,
+            "p95_ms": 147.2,
+            "p99_ms": 199.27,
+            "max_ms": 215.05,
+            "late": 3,
+            "late_pct": 1.327
+          }
+        }
+      }
+    },
+    "1000": {
+      "mlx/metal/int8+m4-fused+tiles": {
+        "updates": 1294,
+        "p50_ms": 94.58,
+        "p95_ms": 185.72,
+        "p99_ms": 214.4,
+        "max_ms": 359.8,
+        "late": 39,
+        "late_pct": 3.014,
+        "preview": {
+          "updates": 1040,
+          "p50_ms": 86.96,
+          "p95_ms": 133.01,
+          "p99_ms": 179.16,
+          "max_ms": 276.91,
+          "late": 4,
+          "late_pct": 0.385
+        },
+        "confirm": {
+          "updates": 254,
+          "p50_ms": 159.87,
+          "p95_ms": 210.38,
+          "p99_ms": 291.1,
+          "max_ms": 359.8,
+          "late": 35,
+          "late_pct": 13.78
+        },
+        "rollover": {
+          "updates": 8,
+          "p50_ms": 185.94,
+          "p95_ms": 200.77,
+          "p99_ms": 203.79,
+          "max_ms": 204.54,
+          "late": 1,
+          "late_pct": 12.5
+        },
+        "chars": 864,
+        "errors": 140,
+        "display_errors": 110,
+        "display_cer_pct": 12.731,
+        "vector_batches": 0,
+        "tiled_batches": 401,
+        "forward_batches": 1331,
+        "cer_pct": 16.204,
+        "peak_mib": 2386.28,
+        "four_active": {
+          "updates": 1176,
+          "p50_ms": 99.54,
+          "p95_ms": 187.02,
+          "p99_ms": 214.42,
+          "max_ms": 359.8,
+          "late": 38,
+          "late_pct": 3.231,
+          "preview": {
+            "updates": 944,
+            "p50_ms": 89.46,
+            "p95_ms": 134.6,
+            "p99_ms": 179.12,
+            "max_ms": 276.91,
+            "late": 3,
+            "late_pct": 0.318
+          },
+          "confirm": {
+            "updates": 232,
+            "p50_ms": 163.76,
+            "p95_ms": 213.93,
+            "p99_ms": 292.19,
+            "max_ms": 359.8,
+            "late": 35,
+            "late_pct": 15.086
+          }
+        }
+      },
+      "mlx/metal/int8+m4-fused+tiles+compact": {
+        "updates": 1294,
+        "p50_ms": 93.33,
+        "p95_ms": 183.63,
+        "p99_ms": 275.32,
+        "max_ms": 398.76,
+        "late": 44,
+        "late_pct": 3.4,
+        "preview": {
+          "updates": 1040,
+          "p50_ms": 86.08,
+          "p95_ms": 139.35,
+          "p99_ms": 219.3,
+          "max_ms": 398.76,
+          "late": 18,
+          "late_pct": 1.731
+        },
+        "confirm": {
+          "updates": 254,
+          "p50_ms": 154.65,
+          "p95_ms": 217.58,
+          "p99_ms": 297.72,
+          "max_ms": 344.48,
+          "late": 26,
+          "late_pct": 10.236
+        },
+        "rollover": {
+          "updates": 8,
+          "p50_ms": 192.71,
+          "p95_ms": 323.08,
+          "p99_ms": 337.66,
+          "max_ms": 341.3,
+          "late": 3,
+          "late_pct": 37.5
+        },
+        "chars": 864,
+        "errors": 136,
+        "display_errors": 106,
+        "display_cer_pct": 12.269,
+        "vector_batches": 931,
+        "tiled_batches": 400,
+        "forward_batches": 1331,
+        "cer_pct": 15.741,
+        "peak_mib": 1757.52,
+        "four_active": {
+          "updates": 1176,
+          "p50_ms": 96.6,
+          "p95_ms": 184.45,
+          "p99_ms": 280.0,
+          "max_ms": 398.76,
+          "late": 43,
+          "late_pct": 3.656,
+          "preview": {
+            "updates": 944,
+            "p50_ms": 89.12,
+            "p95_ms": 143.95,
+            "p99_ms": 219.09,
+            "max_ms": 398.76,
+            "late": 17,
+            "late_pct": 1.801
+          },
+          "confirm": {
+            "updates": 232,
+            "p50_ms": 157.85,
+            "p95_ms": 217.64,
+            "p99_ms": 297.72,
+            "max_ms": 344.48,
+            "late": 26,
+            "late_pct": 11.207
+          }
+        }
+      }
+    }
+  }
+}

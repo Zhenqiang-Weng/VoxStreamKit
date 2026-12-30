@@ -1,0 +1,35 @@
+{
+  "backend": "mlx/metal/int8+m4-fused",
+  "mlx": "0.33.0",
+  "device": "Apple M4",
+  "weight_bytes": 1564928088,
+  "stages_s": {
+    "setup": 0.4306,
+    "read": 1.4777,
+    "encoder": 0.1116,
+    "decoder": 0.3919,
+    "fusion": 0.0336
+  },
+  "load_s": 4.0205,
+  "warm_s": 0.1009,
+  "ready_s": 4.1214,
+  "peak_mlx_mib": 3588.71,
+  "peak_footprint_mib": 3924.56,
+  "ready_footprint_mib": 1443.8,
+  "verified": {
+    "weights": {
+      "audio": "d7253fd0b171170ad9ae2479b59409c24289404f02569256756fdb35dfbf8ada",
+      "lm": "ffa6024ffdde3cfb41fe961151507822c6c79ad2bef9785c236f7f39c499361c"
+    },
+    "streams": {
+      "normal": {
+        "events": 137,
+        "sha256": "8009f1eb4e8cd7fe00b3d333b4d4a40be16c08a02440358f91c05808c5362d66"
+      },
+      "fusion": {
+        "events": 137,
+        "sha256": "8009f1eb4e8cd7fe00b3d333b4d4a40be16c08a02440358f91c05808c5362d66"
+      }
+    }
+  }
+}

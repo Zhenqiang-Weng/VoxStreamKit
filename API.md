@@ -1,0 +1,204 @@
+# Qwen ASR StreamKit 多路实时 API
+
+一个服务进程加载一份本地 Qwen3-ASR-0.6B-hf 权重，同时接收 WebSocket 音频和 HTTP 文件。每条 WebSocket 连接对应一路录音，连接之间可独立开始和结束。
+
+## 启动与试跑
+
+在项目根目录运行，权重准备见[首页](README.md#快速试跑)。已下载到外盘的权重可以通过 `--model` 或环境变量 `QWEN_ASR_STREAMKIT_MODEL` 指定。
+
+使用 MLX INT8 时，可以[预先转换权重](GUIDE.md#mlx-int8-预处理)，再用 `--model models/Qwen3-ASR-0.6B-mlx-int8` 指向导出目录。服务就绪后，`/health` 中的 `mlx_prepacked` 为 `true` 表示已加载预处理权重。该选项与 M4 算子融合相互独立。
+
+~~~bash
+# Apple Silicon
+uv sync --locked --python 3.12 --extra api --extra mlx
+.venv/bin/qwen-asr-streamkit serve --backend mlx --mlx-bits 8
+
+# PyTorch 用户改用以下两条
+# uv sync --locked --python 3.12 --extra api --extra torch
+# .venv/bin/qwen-asr-streamkit serve --backend torch --device auto
+~~~
+
+服务加载并预热后，在另一个终端访问 [HTTP 接口文档](http://127.0.0.1:8000/docs)。默认只监听本机，未提供身份认证和 TLS。需要远程接入时请配置带访问控制的反向代理，支持 WebSocket 升级并限制上传大小。一个设备上先使用单进程，多个 worker 会各自加载权重并划分队列。
+
+~~~bash
+curl -fsS http://127.0.0.1:8000/health
+.venv/bin/python examples/stream_client.py examples/fleurs-cmn.wav
+curl -fsS -F file=@examples/fleurs-cmn.wav http://127.0.0.1:8000/v1/audio/transcriptions
+~~~
+
+[客户端示例](examples/stream_client.py)每 20 ms 发送一包，同时接收结果。方括号内是可能修改的预览。多开几个客户端即可试验随时接入和退出。
+
+## M4 低延迟设置
+
+需要同时接入多路时，可以启用只用于预览的音频及文本 KV 缓存。下面的命令与[优化后的并发实测](benchmarks/M4.md)和[四路 10 分钟随机进出压测](benchmarks/SOAK.md)配置一致。
+
+~~~bash
+.venv/bin/qwen-asr-streamkit serve --backend mlx --mlx-bits 8 \
+  --preview-cache --batch-wait-ms 1 --max-batch-size 4
+~~~
+
+每个 1 秒确认点都重新编码当前 4 秒窗口的有效音频，并重放完整的已确认文字。中间四个预览点只为新帧计算编码器注意力，已确认文字中最近 8 个 token 仍重新计算。更早文字的 KV 来自上一次完整确认，键的位置按本次音频长度旋转校正。近似预览不会覆盖这份缓存。若录音恰好在近似预览时结束，服务会按同一音频时间再返回一次完整解码的 `final`。
+
+该选项默认关闭，适用于 MLX 贪心解码。预览内容和修改次数会有变化。连接开启 `fusion_rounds` 后自动切回完整重放，实际配置见 `ready.preview_cache`。PyTorch 保留完整重放路径。
+
+### M4 算子融合
+
+在 Apple M4 系列上使用 Qwen3-ASR-0.6B-hf 和 MLX INT8 时，可以追加 `--m4-fusion`。它合并解码器的 QKV 和前馈投影，用自定义 Metal 内核处理归一化、位置旋转和预览 KV 插入。该选项与 `--preview-cache` 分开控制，保持原有的预览与确认间隔。
+
+~~~bash
+.venv/bin/qwen-asr-streamkit serve --backend mlx --mlx-bits 8 \
+  --m4-fusion --preview-cache --batch-wait-ms 1 --max-batch-size 4
+~~~
+
+`/health` 的 `backend` 显示 `mlx/metal/int8+m4-fused` 时表示已启用。Python 调用使用 `load_backend(path, backend="mlx", mlx_bits=8, m4_fusion=True)`。此选项默认关闭，显式启用时会校验芯片、模型布局和量化精度。其他设备或精度请省略该参数。详见[算子与四路实时对照](benchmarks/M4_FUSION.md)。
+
+### M4 INT8 分块交错实验
+
+使用 `--m4-int8-tiles` 可同时开启上述融合和分块矩阵乘。服务启动时在内存中重排权重，原始模型文件保持不变。Python 调用使用 `load_backend(path, backend="mlx", mlx_bits=8, m4_int8_tiles=True)`。
+
+~~~bash
+qwen-asr-streamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
+  --m4-int8-tiles --preview-cache --batch-wait-ms 1 --max-batch-size 4
+~~~
+
+启用后 `/health` 中的 `backend` 为 `mlx/metal/int8+m4-fused+tiles`。`m4_tiled_batches` 统计走分块投影的语言模型前向批次，含预热，每次前向只计一次。短输入和词表投影仍走 MLX，因此这个数会小于总前向次数。该实验默认关闭，详见[内存开销、四路延迟与 CER](benchmarks/M4_TILES.md)。
+
+### M4 单份权重与中文识别
+
+下列三个开关相互独立，默认关闭。只需降低内存时可以单独使用 `--m4-compact`。普通话字幕如果需要显示阿拉伯数字，可用以下组合。
+
+~~~bash
+qwen-asr-streamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
+  --m4-compact --sentence-guard --zh-numbers \
+  --preview-cache --batch-wait-ms 1 --max-batch-size 4
+~~~
+
+| 参数 | 作用 |
+| --- | --- |
+| `--m4-compact` | 包含 M4 融合和分块，短续写与长预填充共享同一份交错 INT8 权重。只计算末层用于预测的查询和前馈行，多路共用一次卷积调用。 |
+| `--sentence-guard` | 如果确认点落在句末标点后的前两个 token 内，将这部分留给后续确认轮。预览照常返回，首词正式确认可能变晚。 |
+| `--zh-numbers` | 在每个分段内将中文日期和部分带单位的整数转换为阿拉伯数字。未完成的数字串暂不放进稳定前缀。模型上下文和 token 不变。 |
+
+`/health` 的 `backend` 显示 `mlx/metal/int8+m4-fused+tiles+compact`。按每次语言模型前向的输入行数，1 至 4 行计入 `m4_vector_batches`，更多行计入 `m4_tiled_batches`，计数含预热。WebSocket 的 `ready` 和 `/health` 均返回 `sentence_guard` 与 `zh_numbers`。Python 通过 `load_backend(..., m4_compact=True)` 和 `StreamConfig(..., sentence_guard=True, zh_numbers=True)` 控制。
+
+数字显示只改变文本输出，无法修复听错的数字，也不保证跨分段合并数字。需要逐字原始转写时省略 `--zh-numbers`。详见[原始转写和数字显示的分项评分](benchmarks/M4_COMPACT.md)。
+
+## WebSocket 流式转写
+
+连接 `ws://127.0.0.1:8000/v1/audio/stream`，可选查询参数 `?fusion_rounds=5`。控制消息和服务端事件使用 JSON 文本帧，音频使用二进制帧。发送和接收应并行进行。
+
+| 方向 | 消息 | 处理方法 |
+| --- | --- | --- |
+| 服务端 → 客户端 | `ready` | 已分配会话，返回采样率、通道数、编码、预览与确认间隔、回退及融合设置 |
+| 客户端 → 服务端 | PCM 二进制 | 16 kHz、单声道、有符号 16 位小端，去掉 WAV 头。每帧 1 到 32000 字节，建议每 20 ms 发 640 字节 |
+| 服务端 → 客户端 | `partial` | 用 `text` **替换**该 `segment` 的显示。前缀 `stable_text` 已确认，后半段仍可修订 |
+| 服务端 → 客户端 | `final` | 该段定稿。用完整 `text` 替换该段并追加到终稿一次，长录音可能有多个段 |
+| 客户端 → 服务端 | `{"type":"finish"}` | 音频发送完毕，等待收尾结果。最后一个短包也会解码，总字节数必须为偶数 |
+| 服务端 → 客户端 | `done` | 全流结束，返回 `duration_ms`、`segments`、`limit_hit`。空录音没有 `final` |
+| 客户端 → 服务端 | `{"type":"cancel"}` | 放弃剩余音频，返回 `cancelled` 并关闭。断开连接也会释放会话 |
+| 服务端 → 客户端 | `error` | 检查 `detail`。容量已满关闭码为 1013，输入错误或空闲超时为 1008，推理异常为 1011。超大帧可由传输层直接关闭 |
+
+下面是一条预览事件的格式示例。
+
+~~~json
+{"type":"partial","segment":0,"end_ms":2000,"text":"这并不是告别","stable_text":"这并","final":false,"compute_ms":62.3,"limit_hit":false}
+~~~
+
+`segment` 从 0 开始，`end_ms` 是从该连接起点累计的音频时长。`compute_ms` 是该流从开始推理到生成这次结果的墙钟时间，包含解码过程中等待其他流的时间。直接将已有预览转为定稿时该值为 `null`。客户端实际感受到的延迟还包括发包、初始排队和网络传输。`limit_hit` 表示某轮达到了生成上限，建议记录并检查对应音频。
+
+同一路在任一时刻只有一个推理任务。服务端重组不规则包，应用层额外缓存至多 8 个完整块，再通过阻塞读取向客户端施加背压。避免一次性把整段录音发到 WebSocket。需要连续识别时保持连接并继续发送 PCM，`finish` 或 `cancel` 后下一段录音使用新连接。
+
+## HTTP 文件转写
+
+`POST /v1/audio/transcriptions` 接受 `multipart/form-data`，必填字段 `file` 为单声道 16 kHz PCM16 WAV，可选表单字段 `fusion_rounds` 为 0、3、4 或 5。请求需包含 `Content-Length`。默认文件上限 32 MiB，整个请求另预留 64 KiB 表单开销。缺少长度、超出限制、音频或参数非法分别返回 411、413、422。会话已满返回 503 和 `Retry-After: 1`。
+
+成功返回 `text`、`duration_ms`、`elapsed_ms`、`segments` 和 `limit_hit`。文件按同一流式策略逐块尽快处理，`text` 只拼接定稿段。`elapsed_ms` 包含调度和推理，不含上传与 WAV 解析。文件和 WebSocket 共享容量，压测时应计入文件请求占用的算力。
+
+## 动态批量解码
+
+[调度器](src/qwen_asr_streamkit/batching.py)在每次语言模型前向计算前重新选取已就绪的流。比如 A 正在续写，B 刚到一块音频，两者可以进入同一次前向。若 B 先生成结束符，它会立即返回该块结果并等待下一包，A 继续生成。此时新到的 C 可以加入下一批。尚未完成的流通常排回队尾。若续写已耗去本轮 65% 的时间预算，且有新音频准备加入，调度器允许最多连续两步优先处理快超时的续写，随后恢复轮转。取消后移除排队任务，已经提交给设备的计算允许结束，丢弃该路结果。
+
+- 模型由一个专用线程加载和调用。每路独立持有编码器状态、语言模型 KV、草稿、已确认文字和候选历史。MLX 会合并不同长度音频的编码器矩阵计算，注意力仍按录音隔离。语言模型批量执行预填充、草稿验证和逐 token 续写。
+- [MLX](src/qwen_asr_streamkit/backends/mlx_backend.py) 把本次各路有效 token 拼在一起做线性投影和前馈计算。每层按流分开应用旋转位置编码与因果注意力，直接写入各自缓存，避免把单个续写 token 补到最长输入长度。
+- [PyTorch](src/qwen_asr_streamkit/backends/torch_backend.py) 对历史左补齐、输入右补齐，通过独立的位置索引和掩码隔离各路，只写回有效 KV。MLX、MPS、CPU 有真实权重测试，CUDA 尚未实测。
+- 服务默认每 200 ms 预览，每 1000 ms 检查能否确认，保留 4 个可回退 token，批量验证最多 8 个草稿 token。编码窗口 4 秒，上下文 24 秒，换窗保留最近 8 秒。候选融合默认关闭，可用 `--fusion-rounds` 或每路参数单独设置。
+
+| 启动参数 | 默认 | 用途 |
+| --- | ---: | --- |
+| `--max-batch-size` | 4 | 每次语言模型计算最多合并的路数。设为 1 可对照逐路执行 |
+| `--max-sessions` | 8 | 同时准入的会话上限，包括空闲连接。它不代表可实时运行的路数 |
+| `--batch-wait-ms` | 3 | 多路在线时新音频最多等待的毫秒数。从入队时计时，凑齐即发。单路及连续续写无需等待 |
+| `--idle-timeout` | 30 | 等待下一条 WebSocket 消息或一次结果写出的秒数 |
+| `--max-upload-mib` | 32 | 单个 WAV 文件上限 |
+| `--language` | zh | 本进程识别语言，另可用 en、yue、ja 或英文语言名 |
+
+`GET /health` 返回运行后端、识别参数、`active_sessions`、容量和累计批次统计。`forward_batches` 的键为实际前向路数，值为执行次数。`mixed_prefill_decode_batches` 单独统计同时含新音频预填充和其他流续写的批次。`encoder_batches` 统计 MLX 编码器批次，`priority_steps` 统计为临近超时的续写优先执行的步数。观察压测前后的计数差即可确认是否真正合批。
+
+## M4 并发实测
+
+下表保留首次实现动态解码的基线。新版本另有[音频合批、预览缓存和调度优化实测](benchmarks/M4.md)，其中包含四路长录音和预览修订统计。
+
+Apple M4，16 GB 统一内存，MLX Metal，音频编码器 FP16，语言模型 INT8，单进程。预览 200 ms，确认 1000 ms，等待合批 3 ms，最多每批 4 路，关闭候选融合。每轮延迟从对应音频块的**计划采集结束时刻**算到本机 WebSocket 客户端收到结果，含发包偏差、等待、计算与回传。统计所有流完整 200 ms 块的分位数，未计入启动、建连和最后不足 200 ms 的尾包。该指标与从开口算起的首字延迟不同。
+
+**长录音**使用三条 FLEURS 普通话连续录音，依次相隔 1333 ms 开始，每 20 ms 送一包。三路总时长 517.70 秒，各输出 11 段。2588 次完整更新 P50 为 60.24 ms，P95 为 129.80 ms，最慢 207.62 ms。其中 7 轮超过 200 ms，占 0.27%。实际执行双路前向 485 次、三路前向 8 次，含预填充与续写的混合批共 393 次。全部结束后会话数为 0。
+
+| [原始结果](benchmarks/results/api/long-3.json) | 音频秒数 | 超过 200 ms | 错字 / 参考字 | CER | 相对单路的归一化编辑数 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FLEURS 1 | 168.84 | 6 / 844 | 57 / 543 | 10.50% | 0 |
+| FLEURS 2 | 177.44 | 0 / 887 | 48 / 550 | 8.73% | 0 |
+| FLEURS 3 | 171.42 | 1 / 857 | 70 / 586 | 11.95% | 0 |
+| 合计 | 517.70 | 7 / 2588 | 175 / 1679 | 10.42% | 0 |
+
+单路对照取[候选融合实验](benchmarks/FUSION.md)中关闭融合的 `draft200`。比较前校验每条录音的 PCM 摘要。CER 采用相同的 NFKC、大小写和字母数字归一化，忽略标点与空格。浮点精度和批次形状可能改变接近并列的候选排序，这次结果相同不能保证其他录音也逐字相同。
+
+**短时并发**按顺序取三条 FLEURS 和一条课程录音，各截取开头 27.15 秒，覆盖首次换窗。1333 ms 使音频块错开，1000 ms 使各路更新落在同一时刻。每项为一次实测。
+
+| 连接数 | 相邻启动间隔 | P50 ms | P95 ms | 超过 200 ms | 混合批次 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [1 路](benchmarks/results/api/1.json) | — | 55.32 | 87.90 | 0 / 135 | 0 |
+| [2 路](benchmarks/results/api/2.json) | 1333 ms | 56.25 | 117.34 | 0 / 270 | 22 |
+| [3 路](benchmarks/results/api/3.json) | 1333 ms | 55.23 | 126.38 | 1 / 405 | 49 |
+| [3 路](benchmarks/results/api/3-aligned.json) | 1000 ms | 123.04 | 168.60 | 1 / 405 | 20 |
+| [4 路](benchmarks/results/api/4.json) | 1333 ms | 72.27 | 244.19 | 57 / 540 | 160 |
+| [4 路](benchmarks/results/api/4-aligned.json) | 1000 ms | 147.84 | 242.44 | 56 / 540 | 83 |
+
+**同一服务关闭合批**。只把 `--max-batch-size` 设为 1，各流仍按前向计算轮转。对照使用相同音频、预览设置和相邻启动间隔。
+
+| 3 路客户端 | 前向次数，逐路 → 动态 | P95 ms，逐路 → 动态 | 超过 200 ms，逐路 → 动态 |
+| --- | ---: | ---: | ---: |
+| [1000 ms 对照](benchmarks/results/api/3-serial-aligned.json) | 870 → 460 | 205.06 → 168.60 | 28 → 1 |
+| [1333 ms 对照](benchmarks/results/api/3-serial.json) | 870 → 797 | 136.04 → 126.38 | 4 → 1 |
+
+同一时刻到达的音频更容易合批。错开接入时，逐路和动态的 P50 分别为 51.13 和 55.23 ms，动态合批降低了这次测试中的高分位延迟。若优先考虑 200 ms 预览，可在这台 M4 上先用 `--max-sessions 3`。四路短测中约一成更新跨过下一次预览时刻。负载、音频内容和设备温度都会影响结果。
+
+### 复现
+
+启动服务后，在没有其他连接时运行[并发测试客户端](benchmarks/api_streams.py)。脚本验证每次更新的音频位置、已确认前缀、段号、生成上限和收尾时长。默认只输出数值，加入 `--show-text` 可在本地查看转写。
+
+~~~bash
+# 用随附样例验证多路接入
+.venv/bin/python benchmarks/api_streams.py examples/fleurs-cmn.wav --streams 3 --stagger-ms 1000
+
+# 用各自不同的录音跑短测，改变 --streams 和 --stagger-ms 可复测表中各组
+.venv/bin/python benchmarks/api_streams.py benchmarks/data/fleurs.wav benchmarks/data/fleurs2.wav \
+  benchmarks/data/fleurs3.wav benchmarks/data/lecture.wav --streams 4 --stagger-ms 1333 --seconds 27.15
+
+# 三条完整录音，读取同名 .txt 参考稿并核对单路基线
+.venv/bin/python benchmarks/api_streams.py benchmarks/data/fleurs.wav benchmarks/data/fleurs2.wav \
+  benchmarks/data/fleurs3.wav --streams 3 --stagger-ms 1333 --score \
+  --baseline-dir benchmarks/data/timing/fusion
+~~~
+
+完整数据见[录音准备步骤](benchmarks/BEAM.md#复现)和[单路基线](benchmarks/FUSION.md#复现)。没有本机历史结果时可去掉 `--baseline-dir`，没有参考稿时再去掉 `--score`。
+
+### 自动测试
+
+~~~bash
+uv sync --locked --extra api --extra dev --extra mlx --extra torch
+.venv/bin/python -m pytest -q
+QWEN_ASR_STREAMKIT_TEST_DEVICES=mlx,mps,cpu \
+QWEN_ASR_STREAMKIT_TEST_WAV=examples/fleurs-cmn.wav \
+  .venv/bin/python -m pytest tests/test_model.py -q -k real_continuous_batch
+~~~
+
+真实模型测试对照逐路解码，包含不同长度的新音频、续写和草稿，随后移除中间一行、重排保留的流并继续解码。按本机可用后端调整设备列表。

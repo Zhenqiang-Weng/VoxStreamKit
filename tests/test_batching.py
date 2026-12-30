@@ -1,0 +1,194 @@
+import asyncio
+from threading import Event, get_ident
+
+import numpy as np
+import pytest
+
+from qwen_asr_streamkit.batching import BusyError, DynamicBatcher
+from qwen_asr_streamkit.decoding import LMRequest, batch_predictions
+from qwen_asr_streamkit.stream import StreamConfig
+
+CONFIG = StreamConfig(chunk_ms=200, commit_ms=1000)
+
+
+def pcm(c):
+    return np.full(3200, ord(c), dtype=np.int16)
+
+
+def test_new_stream_joins_a_decode_and_exits_early(echo):
+    entered, release = Event(), Event()
+    original = echo.forward
+
+    def block_first(*args):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return original(*args)
+
+    echo.forward = block_first
+
+    async def run():
+        async with DynamicBatcher(lambda: echo, CONFIG, warmup=False) as engine:
+            a = engine.open()
+            early = asyncio.create_task(a.feed(pcm("A")))
+            assert await asyncio.to_thread(entered.wait, 5)
+            try:
+                with pytest.raises(RuntimeError, match="already decoding"):
+                    await a.feed(pcm("X"))
+                b = engine.open()
+                late = asyncio.create_task(b.feed(pcm("B")))
+                await asyncio.sleep(0)
+                assert list(engine.queue) == [b]
+            finally:
+                release.set()
+            assert (await late)[0].text == "B"
+            assert (await b.finish())[0].text == "B"
+            assert (await early)[0].text == "AAAAA"
+            assert engine.metrics()["active_sessions"] == 1
+            assert (await a.finish())[0].text == "AAAAA"
+            assert engine.metrics()["mixed_prefill_decode_batches"] == 1
+            assert engine.metrics()["forward_batches"] == {1: 4, 2: 2}
+            assert len(echo.threads) == 1 and get_ident() not in echo.threads
+        assert not engine.streams and not engine.sessions
+
+    asyncio.run(run())
+
+
+def test_cancel_mid_batch_and_refill_slot(echo):
+    entered, release = Event(), Event()
+    original = echo.forward_batch
+
+    def block_batch(requests):
+        entered.set()
+        assert release.wait(5)
+        return original(requests)
+
+    echo.forward_batch = block_batch
+
+    async def run():
+        async with DynamicBatcher(lambda: echo, CONFIG, max_sessions=2, warmup=False) as engine:
+            a, b = engine.open(), engine.open()
+            with pytest.raises(BusyError):
+                engine.open()
+            first = asyncio.create_task(a.feed(pcm("A")))
+            second = asyncio.create_task(b.feed(pcm("B")))
+            assert await asyncio.to_thread(entered.wait, 5)
+            try:
+                a.close()
+                a.close()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+                # Cancel queued work before the same slot is reused.
+                abandoned = engine.open()
+                waiting = asyncio.create_task(abandoned.feed(pcm("X")))
+                await asyncio.sleep(0)
+                abandoned.close()
+                with pytest.raises(asyncio.CancelledError):
+                    await waiting
+                assert not engine.queue
+                c = engine.open()
+                third = asyncio.create_task(c.feed(pcm("C")))
+                await asyncio.sleep(0)
+            finally:
+                release.set()
+            assert (await second)[0].text == "B"
+            assert (await third)[0].text == "C"
+            assert echo.inputs == [3200] * 3
+            assert echo.batches == [(False, False), (False, True)]
+            assert not a.pending and a.closed
+            await asyncio.gather(b.finish(), c.finish())
+            assert not engine.sessions
+
+    asyncio.run(run())
+
+
+def test_failure_retires_only_affected_jobs_and_frees_capacity(echo):
+    def fail(_):
+        raise ValueError("bad prediction")
+
+    echo.forward_batch = fail
+
+    async def run():
+        async with DynamicBatcher(lambda: echo, CONFIG, max_batch_size=2, warmup=False) as engine:
+            a, b, c = (engine.open() for _ in range(3))
+            errors = await asyncio.gather(
+                a.feed(pcm("A")), b.feed(pcm("B")), c.feed(pcm("C")), return_exceptions=True
+            )
+            assert all(isinstance(err, ValueError) for err in errors[:2])
+            assert errors[2][0].text == "C"
+            assert engine.sessions == {c}
+            assert (await c.finish())[0].final
+            d = engine.open()
+            assert (await d.feed(pcm("D")))[0].text == "D"
+
+    asyncio.run(run())
+
+
+def test_serial_mode_and_limits(echo):
+    async def run():
+        async with DynamicBatcher(lambda: echo, CONFIG, max_batch_size=1, warmup=False) as engine:
+            a, b = engine.open(), engine.open()
+            with pytest.raises(ValueError):
+                await a.feed(np.zeros(3201))
+            assert await b.finish() == []
+            assert (await a.feed(pcm("X")))[0].text == "X"
+            assert not echo.batches
+        assert a.closed and b.closed
+        with pytest.raises(BusyError):
+            engine.open()
+
+    asyncio.run(run())
+    for limits in ({"max_batch_size": 0}, {"max_sessions": 0}, {"wait_ms": -1}):
+        with pytest.raises(ValueError):
+            DynamicBatcher(lambda: echo, CONFIG, **limits)
+
+
+def test_top_k_neighbour_does_not_change_greedy_tie_breaking():
+    greedy = LMRequest([], (), None, (1,))
+    verify = LMRequest([], (), None, (2,), draft=(3,), top_k=2)
+    ranked = ((10, -0.5), (11, -0.5))
+    result = batch_predictions(
+        [greedy, verify], None, lambda _: [11, 10, 11], lambda _, k: (ranked,) * 3
+    )
+    assert result == [11, (ranked, ranked)]
+
+
+def test_encoder_batch_isolated_from_continuations(echo):
+    sizes = []
+
+    def encode(requests):
+        sizes.append(len(requests))
+        return [r.run(echo) for r in requests]
+
+    echo.encode_batch = encode
+
+    async def run():
+        async with DynamicBatcher(lambda: echo, CONFIG, max_batch_size=2, warmup=False) as engine:
+            a, b, c = engine.open(), engine.open(), engine.open()
+            results = await asyncio.gather(a.feed(pcm("A")), b.feed(pcm("B")), c.feed(pcm("C")))
+            assert [r[0].text for r in results] == ["AAAAA", "B", "C"]
+            assert sizes == [2, 1]
+            assert engine.metrics()["encoder_batches"] == {1: 1, 2: 1}
+            assert engine.metrics()["mixed_prefill_decode_batches"] >= 1
+
+    asyncio.run(run())
+
+
+def test_urgent_continuation_cannot_keep_skipping_new_streams(echo):
+    from qwen_asr_streamkit.batching import _Job
+
+    async def run():
+        async with DynamicBatcher(lambda: echo, CONFIG, wait_ms=0, warmup=False) as engine:
+            first, later = engine.open(), engine.open()
+            loop = asyncio.get_running_loop()
+            active = _Job(first, pcm("A"), loop.create_future(), steps=iter(()), arrived=-1)
+            new = _Job(later, pcm("B"), loop.create_future())
+            engine.enqueue(new)
+            for _ in range(2):
+                engine.enqueue(active)
+                assert engine._take_jobs() == [active]
+            engine.enqueue(active)
+            assert engine._take_jobs() == [new, active]
+            assert engine.metrics()["priority_steps"] == 2
+
+    asyncio.run(run())

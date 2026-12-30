@@ -33,7 +33,7 @@ def clips(source="fleurs"):
         raise ValueError("Audio and clip manifest disagree")
 
 
-def play(stream, samples, paced=True, clock=perf_counter, wait=sleep):
+def play(stream, samples, paced=True, clock=perf_counter, wait=sleep, observe=None):
     """No relative sleeps or dropping packets. Overdue packets queue on the original clock."""
     events = []
     start = clock()
@@ -48,10 +48,15 @@ def play(stream, samples, paced=True, clock=perf_counter, wait=sleep):
         returned = clock()
         for event in batch:
             events.append((event, due, sent - start, returned - start))
+            if observe is not None:
+                observe(event)
     sent = clock()
     batch = stream.finish()
     returned = clock()
     events.extend((e, len(samples) / 16000, sent - start, returned - start) for e in batch)
+    if observe is not None:
+        for event in batch:
+            observe(event)
     return events
 
 

@@ -1,0 +1,175 @@
+"""The M4 option should never require MLX on other platforms."""
+
+import os
+
+import pytest
+
+from qwen_asr_streamkit import load_backend
+from qwen_asr_streamkit.cli import parser
+
+
+def test_cli_keeps_m4_opt_in():
+    assert not parser().parse_args(["in.wav"]).m4_fusion
+    assert not parser().parse_args(["in.wav"]).m4_int8_tiles
+    assert parser().parse_args(["in.wav", "--m4-int8-tiles"]).m4_int8_tiles
+    opts = parser().parse_args(["in.wav", "--m4-compact", "--sentence-guard", "--zh-numbers"])
+    assert opts.m4_compact and opts.sentence_guard and opts.zh_numbers
+    opts = parser().parse_args(["in.wav", "--backend", "mlx", "--mlx-bits", "8", "--m4-fusion"])
+    assert opts.m4_fusion and opts.mlx_bits == 8
+
+
+@pytest.mark.parametrize(("backend", "bits"), [("torch", 8), ("mlx", 4), ("mlx", None)])
+def test_m4_rejects_wrong_runtime_or_quantization_before_importing_mlx(tmp_path, backend, bits):
+    for name in ("config.json", "tokenizer.json", "model.safetensors"):
+        (tmp_path / name).touch()
+    with pytest.raises(ValueError, match="m4-fusion"):
+        load_backend(tmp_path, backend=backend, mlx_bits=bits, m4_fusion=True)
+    with pytest.raises(ValueError, match="m4-int8-tiles"):
+        load_backend(tmp_path, backend=backend, mlx_bits=bits, m4_int8_tiles=True)
+    with pytest.raises(ValueError, match="m4-compact"):
+        load_backend(tmp_path, backend=backend, mlx_bits=bits, m4_compact=True)
+
+
+@pytest.mark.skipif(
+    "mlx-compact" not in os.getenv("QWEN_ASR_STREAMKIT_TEST_DEVICES", "").split(","),
+    reason="Requires the opt-in M4 Metal runtime",
+)
+@pytest.mark.parametrize("k", [1024, 2048, 3072])
+def test_compact_projections_share_interleaved_buffers_for_all_row_counts(k):
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    from qwen_asr_streamkit.backends.mlx_tiles import CompactLinear, interleave
+
+    mx.random.seed(31)
+    layer = nn.QuantizedLinear(k, 64, bias=False, group_size=64, bits=8)
+    w = mx.random.normal((64, k), dtype=mx.float16)
+    layer.weight, layer.scales, layer.biases = mx.quantize(w, group_size=64, bits=8)
+    dense = mx.dequantize(layer.weight, layer.scales, layer.biases, group_size=64, bits=8)
+    op = CompactLinear(interleave(layer))
+    assert not hasattr(op, "original")
+    parts = op.split([32, 48])
+    with pytest.raises(ValueError, match="16-channel"):
+        op.split([31])
+    for m in (1, 2, 3, 4, 5, 9, 15, 16, 19, 33):
+        x = mx.random.normal((1, m, k * 2), dtype=mx.float16)[..., ::2]
+        y = op(x)
+        expected = x.astype(mx.float32) @ dense.astype(mx.float32).T
+        error = mx.linalg.norm(y - expected) / mx.linalg.norm(expected)
+        assert error.item() < 0.001
+        assert mx.array_equal(y, mx.concatenate([p(x) for p in parts], axis=-1)).item()
+    x = mx.random.normal((3, 2, k), dtype=mx.float16)
+    assert mx.array_equal(op(x), op(x.reshape(6, k)).reshape(3, 2, 64)).item()
+    with pytest.raises(ValueError, match="FP16"):
+        op(x.astype(mx.float32))
+
+
+@pytest.mark.skipif(
+    "mlx-tiles" not in os.getenv("QWEN_ASR_STREAMKIT_TEST_DEVICES", "").split(","),
+    reason="Requires the opt-in M4 Metal runtime",
+)
+def test_tiled_matmul_groups_tails_and_native_fallback():
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    from qwen_asr_streamkit.backends.mlx_tiles import TiledLinear
+
+    mx.random.seed(13)
+    k, n = 192, 48
+    layer = nn.QuantizedLinear(k, n, bias=False, group_size=64, bits=8)
+    w = mx.random.normal((n, k), dtype=mx.float16)
+    layer.weight, layer.scales, layer.biases = mx.quantize(w, group_size=64, bits=8)
+    tiled = TiledLinear(layer)
+    ref = mx.dequantize(layer.weight, layer.scales, layer.biases, group_size=64, bits=8)
+    for m in (16, 17, 24, 31, 32, 49):
+        x = mx.random.normal((1, 2 * m, k), dtype=mx.float16)[:, ::2]
+        y = tiled(x)
+        assert y.shape == (1, m, n) and y.dtype == mx.float16
+        expected = x.astype(mx.float32) @ ref.astype(mx.float32).T
+        rel = mx.linalg.norm(y - expected) / mx.linalg.norm(expected)
+        assert rel.item() < 0.001
+
+    for shape in ((1, 1, k), (1, 4, k), (1, 15, k), (2, 16, k), (32, k)):
+        x = mx.random.normal(shape, dtype=mx.float16)
+        assert mx.array_equal(tiled(x), layer(x)).item()
+    with pytest.raises(ValueError, match="input channels"):
+        tiled(mx.zeros((1, 16, k + 1), dtype=mx.float16))
+    with pytest.raises(ValueError, match="affine INT8"):
+        TiledLinear(nn.QuantizedLinear(k, n, bias=False, group_size=64, bits=4))
+    layer.scales = layer.scales.astype(mx.float32)
+    with pytest.raises(ValueError, match="layout"):
+        TiledLinear(layer)
+
+
+@pytest.mark.skipif(
+    "mlx-m4" not in os.getenv("QWEN_ASR_STREAMKIT_TEST_DEVICES", "").split(","),
+    reason="Requires the opt-in M4 Metal runtime",
+)
+def test_m4_rotary_insertion_on_identical_projection_rows():
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+
+    from qwen_asr_streamkit.backends.mlx_m4 import Layout, M4Fusion
+    from qwen_asr_streamkit.decoding import LMRequest, TextKV
+
+    mx.random.seed(85)
+
+    def samples(*shape):
+        return mx.random.normal(shape, dtype=mx.float16)
+
+    def rotate(x, offset):
+        return mx.fast.rope(x, 128, traditional=False, base=1_000_000, scale=1, offset=offset)
+
+    # Reuse two distinct snapshots with different shifts. The middle request
+    # is a plain continuation with a substantially longer history.
+    requests, spans, rows = [], [], 0
+    for offset, front, past, delta, tail in [
+        (20, 7, 4, 2, 8),
+        (257, 1, 0, 0, 0),
+        (9, 11, 6, 5, 12),
+    ]:
+        pair = (samples(1, 8, past, 128), samples(1, 8, past, 128)) if past else None
+        snapshot = TextKV(offset + front - delta, (5,) * past, [pair]) if past else None
+        requests.append(
+            LMRequest(
+                [SimpleNamespace(offset=offset)],
+                (),
+                range(front - 1),
+                (2,) * (tail + 1),
+                preview=snapshot,
+            )
+        )
+        spans.append(slice(rows, rows + front + tail))
+        rows += front + tail
+
+    f = M4Fusion(SimpleNamespace(layers=[], parameters=lambda: {}))
+    packed = samples(1, rows, 4096)
+    f.qkv.append(lambda _: packed)
+    a = SimpleNamespace(
+        q_norm=SimpleNamespace(weight=samples(128)), k_norm=SimpleNamespace(weight=samples(128))
+    )
+    result = f.project(0, a, packed, Layout(requests, spans, 1))
+    q, k, v = mx.split(packed, [2048, 3072], axis=-1)
+    q = mx.fast.rms_norm(q.reshape(1, rows, 16, 128), a.q_norm.weight, 1e-6).transpose(0, 2, 1, 3)
+    k = mx.fast.rms_norm(k.reshape(1, rows, 8, 128), a.k_norm.weight, 1e-6).transpose(0, 2, 1, 3)
+    v = v.reshape(1, rows, 8, 128).transpose(0, 2, 1, 3)
+    qs, ks, vs = [], [], []
+    for req, span in zip(requests, spans, strict=True):
+        offset = req.cache[0].offset
+        cut = span.start + len(req.audio) + 1
+        qs.append(rotate(q[:, :, span.start : cut], offset))
+        ks.append(rotate(k[:, :, span.start : cut], offset))
+        vs.append(v[:, :, span.start : cut])
+        if req.preview:
+            start = offset + cut - span.start
+            old_k, old_v = req.preview.layers[0]
+            shifted = rotate(old_k.reshape(1, -1, 1, 128), start - req.preview.start)
+            ks.append(shifted.reshape(old_k.shape))
+            vs.append(old_v)
+            end = start + len(req.preview.ids)
+            qs.append(rotate(q[:, :, cut : span.stop], end))
+            ks.append(rotate(k[:, :, cut : span.stop], end))
+            vs.append(v[:, :, cut : span.stop])
+    for actual, parts in zip(result, (qs, ks, vs), strict=True):
+        assert mx.array_equal(actual, mx.concatenate(parts, axis=2)).item()

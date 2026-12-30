@@ -46,6 +46,30 @@ uv sync --locked --python 3.12 --extra mlx --extra mic
 
 PyTorch 用户将 `--backend mlx --mlx-bits 8` 换成 `--backend torch --device auto`。Windows 下将 `.venv/bin/` 换成 `.venv\Scripts\`。麦克风输入需要 PortAudio。WAV 和标准输入使用 16 kHz、单声道、16 位 PCM。命令行文件模式尽快处理输入，[计时程序](benchmarks/realtime.py)按每 20 ms 一包原速回放。
 
+## 多路实时 API
+
+用 `serve` 启动本地 HTTP 和 WebSocket 服务。模型常驻内存，新流可以在其他流解码时加入，每路单独维护音频、已确认文字和 KV 缓存。正常结束、取消或断线都会释放对应的会话。
+
+~~~bash
+uv sync --locked --extra mlx --extra api
+.venv/bin/qwen-asr-streamkit serve --backend mlx
+
+# 另开终端，原速播放示例音频给 WebSocket 服务
+.venv/bin/python examples/stream_client.py
+# 或通过 HTTP 上传完整录音
+curl -F file=@examples/fleurs-cmn.wav http://127.0.0.1:8000/v1/audio/transcriptions
+~~~
+
+服务默认每 200 ms 更新预览，每 1000 ms 检查确认前缀，启用 8 个 token 的句尾批量验证。MLX 服务默认使用 INT8。其他平台把安装命令中的 `mlx` 换为 `torch`，启动时用 `--backend torch`。详见[接口协议、动态批量解码和 M4 并发实测](API.md)。
+
+在 M4 上优先降低并发延迟时，可在启动命令后加 `--preview-cache --batch-wait-ms 1`。该模式只在可修改的预览轮近似复用音频与文字 KV，每秒确认时完整重算当前窗口。详见[M4 四路实测和预览差异](benchmarks/M4.md)及[10 分钟随机进出压测](benchmarks/SOAK.md)。
+
+M4 使用 MLX INT8 时还可加 `--m4-fusion` 开启[解码器算子融合](benchmarks/M4_FUSION.md)。实验开关 `--m4-int8-tiles` 包含上述融合，另使用[分块交错权重与 Metal 矩阵乘](benchmarks/M4_TILES.md)。其他平台继续使用原有后端。
+
+使用 `--m4-compact` 时，短续写与预填充共享一套交错权重，可省去 446.25 MiB 的副本。`--sentence-guard` 和 `--zh-numbers` 分别控制句首确认和中文数字显示。参见[使用方法](API.md#m4-单份权重与中文识别)和[四路 CER 对照](benchmarks/M4_COMPACT.md)。
+
+经常重启服务时，可用 [`pack-mlx` 一次性导出 INT8 权重](GUIDE.md#mlx-int8-预处理)。本机 M4 使用内置盘副本时，5 次新进程加载和预热的中位数为 1.31 秒。[启动实测与内存](benchmarks/MLX_LOAD.md)
+
 ## Python 接入
 
 ~~~python
@@ -83,6 +107,12 @@ for event in stream.finish():
 
 平均处理速度跟得上单路输入，短时会有卡顿。需要更多计算余量时试试 `--chunk-ms 500 --window-chunks 8 --commit-ms 1000`。请参阅[完整实验条件与逐轮数据](benchmarks/PREVIEW200.md)和[文本确认策略对比](benchmarks/COMMIT.md)。
 
+在 200 ms 模式下，建议加上 [`--draft-tokens 8`](GUIDE.md#批量验证上一轮的句尾)。在[新一轮 M4 对照实验](benchmarks/STRATEGY.md#批量验证句尾)中，逐个解码与批量验证的超时次数分别为 45 和 1，三条录音终稿完全一致。该选项默认关闭。
+
+[动态回退与局部 Beam 2、3、4 实测](benchmarks/BEAM.md)增加了 16 句未用过的普通话录音。五组均保持 200 ms 预览、1000 ms 确认。固定回退、仅动态回退、三个 Beam 宽度的合计 CER 分别为 10.42%、9.83%、10.60%。仅动态回退的优势主要来自数字写法，三个 Beam 宽度均未改善新录音的 CER。实时字幕建议继续使用固定回退 4 个 token 与批量验证 8 个 token。
+
+[跨轮候选融合实验](benchmarks/FUSION.md)保持固定回退，单独比较前 3、4、5 轮的候选概率。5 轮融合在一次 M4 原速测试中的 3487 轮完整更新均按时返回，CER 为 10.48%，比不融合多错 1 字。可用 [`--fusion-rounds`](GUIDE.md#跨轮候选融合) 试验，默认关闭。
+
 ## 工作原理与限制
 
 [Qwen3-ASR 官方实现](https://github.com/QwenLM/Qwen3-ASR#streaming-inference)提供基于 vLLM 的流式推理。StreamKit 直接加载上述权重，在 MLX 和 PyTorch 上自行管理[音频分块、KV 缓存和文本确认](GUIDE.md#新音频怎样插进解码上下文)，不依赖 vLLM。
@@ -93,6 +123,6 @@ for event in stream.finish():
 
 ## 开发与许可
 
-无权重测试可用 `uv sync --locked --extra dev` 后执行 `.venv/bin/pytest -q`。若需要保留 MLX 或 PyTorch，请在同步时一并指定相应的 extra。真实权重测试和缓存接口见[使用指南](GUIDE.md)。
+无权重测试可用 `uv sync --locked --extra dev --extra api` 后执行 `.venv/bin/pytest -q`。若需要保留 MLX 或 PyTorch，请在同步时一并指定相应的 extra。真实权重测试和缓存接口见[使用指南](GUIDE.md)。
 
 代码使用 [Apache-2.0](LICENSE)。模型权重需单独下载。随附音频、演示和数据来源见[素材与署名](MEDIA.md)。

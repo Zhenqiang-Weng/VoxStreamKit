@@ -1,0 +1,255 @@
+import io
+import wave
+from dataclasses import replace
+from threading import Event
+
+import numpy as np
+import pytest
+
+from qwen_asr_streamkit import StreamConfig
+
+pytest.importorskip("fastapi")
+from fastapi.testclient import TestClient
+
+from qwen_asr_streamkit.server import DEFAULT_CONFIG, create_app
+
+WS = "/v1/audio/stream"
+HTTP = "/v1/audio/transcriptions"
+
+
+def client(echo, **kwargs):
+    return TestClient(create_app(loader=lambda: echo, warmup=False, **kwargs))
+
+
+def pcm(text="B", length=3200):
+    return np.full(length, ord(text), dtype="<i2").tobytes()
+
+
+def wav(samples=3200, rate=16000):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as f:
+        f.setparams((1, 2, rate, 0, "NONE", "NONE"))
+        f.writeframes(pcm(length=samples))
+    return buf.getvalue()
+
+
+def test_wav_and_segment_finalization(echo):
+    config = StreamConfig(chunk_ms=200, segment_ms=400)
+    with client(echo, config=config) as api:
+        assert api.get("/docs").status_code == 200
+        assert HTTP in api.get("/openapi.json").json()["paths"]
+        result = api.post(HTTP, files={"file": ("sample.wav", wav(7200))})
+        assert result.status_code == 200
+        body = result.json()
+        assert body["text"] == "BB"
+        assert body["duration_ms"] == 450
+        assert body["segments"] == 2 and not body["limit_hit"]
+        assert body["elapsed_ms"] > 0
+        assert echo.inputs == [3200, 3200, 800]
+        health = api.get("/health").json()
+        assert health["active_sessions"] == 0 and health["backend"] == "echo"
+        assert health["forward_batches"] == {"1": 6}
+
+
+def test_m4_fusion_is_explicit_and_selects_int8(echo, monkeypatch):
+    calls = []
+
+    def capture(path, **kwargs):
+        calls.append(kwargs)
+        return echo
+
+    monkeypatch.setattr("qwen_asr_streamkit.server.load_backend", capture)
+    for enabled in (False, True):
+        echo.prepacked = enabled
+        with TestClient(create_app(backend="mlx", m4_fusion=enabled, warmup=False)) as api:
+            assert api.get("/health").json()["mlx_prepacked"] is enabled
+            assert calls[-1]["m4_fusion"] is enabled
+            assert calls[-1]["m4_int8_tiles"] is False
+            assert calls[-1]["mlx_bits"] == 8
+    with TestClient(create_app(backend="mlx", m4_int8_tiles=True, warmup=False)) as api:
+        assert api.get("/health").json()["m4_tiled_batches"] == 0
+        assert calls[-1]["m4_int8_tiles"] is True
+        assert calls[-1]["mlx_bits"] == 8
+    with TestClient(create_app(backend="mlx", m4_compact=True, warmup=False)) as api:
+        assert calls[-1]["m4_compact"] is True
+        assert api.get("/health").json()["m4_vector_batches"] == 0
+
+
+def test_wav_input_validation_and_upload_limit(echo):
+    with client(echo, max_upload_mib=1) as api:
+        for bad in [wav(0), wav(rate=8000), b"invalid", wav()[:-1]]:
+            assert api.post(HTTP, files={"file": bad}).status_code == 422
+        assert api.post(HTTP, files={"file": b"x" * (2**20 + 1)}).status_code == 413
+        assert api.post(HTTP, content=b"x" * (2**20 + 65537)).status_code == 413
+        assert api.post(HTTP, content=iter([b"body"])).status_code == 411
+        result = api.post(HTTP, files={"file": wav()}, data={"fusion_rounds": 2})
+        assert result.status_code == 422
+        assert api.get("/health").json()["active_sessions"] == 0
+        assert not echo.inputs
+
+
+def test_ws_odd_splits_coalescing_commit_and_final_short_tail(echo):
+    with client(echo) as api, api.websocket_connect(WS) as ws:
+        ready = ws.receive_json()
+        assert ready["type"] == "ready" and ready["encoding"] == "pcm_s16le"
+        assert ready["chunk_ms"] == 200 and ready["commit_ms"] == 1000
+        data = pcm("A", 16080)
+        for frame in (data[:1], data[1:5000], data[5000:]):
+            ws.send_bytes(frame)
+        ws.send_json({"type": "finish"})
+        for i in range(1, 6):
+            event = ws.receive_json()
+            assert event["type"] == "partial" and event["text"] == "AAAAA"
+            assert event["stable_text"] == ("A" if i == 5 else "")
+            assert event["end_ms"] == 200 * i
+        final = ws.receive_json()
+        assert final["type"] == "final" and final["end_ms"] == 1005
+        assert final["text"] == final["stable_text"] == "AAAAAA"
+        assert ws.receive_json() == {
+            "type": "done",
+            "duration_ms": 1005,
+            "segments": 1,
+            "limit_hit": False,
+        }
+        assert ws.receive()["code"] == 1000
+        assert api.get("/health").json()["active_sessions"] == 0
+
+
+def test_ws_cancel_busy_disconnect_and_replacement(echo):
+    with client(echo, max_sessions=1) as api:
+        with api.websocket_connect(WS) as first:
+            assert first.receive_json()["type"] == "ready"
+            with api.websocket_connect(WS) as overflow:
+                assert overflow.receive_json()["type"] == "error"
+                assert overflow.receive()["code"] == 1013
+            response = api.post(HTTP, files={"file": wav()})
+            assert response.status_code == 503 and response.headers["retry-after"] == "1"
+            first.send_bytes(pcm(length=80))
+            first.send_json({"type": "cancel"})
+            assert first.receive_json() == {"type": "cancelled"}
+            assert first.receive()["code"] == 1000
+        assert not echo.inputs
+        with api.websocket_connect(WS + "?fusion_rounds=5") as disconnected:
+            assert disconnected.receive_json()["fusion_rounds"] == 5
+            disconnected.close()
+            assert api.get("/health").json()["active_sessions"] == 0
+        with api.websocket_connect(WS) as fresh:
+            assert fresh.receive_json()["fusion_rounds"] == 0
+            fresh.send_json({"type": "finish"})
+            assert fresh.receive_json()["segments"] == 0
+            assert fresh.receive()["code"] == 1000
+
+
+def test_two_live_streams_have_independent_output(echo):
+    with client(echo, batch_wait_ms=20) as api:
+        with api.websocket_connect(WS) as a, api.websocket_connect(WS) as b:
+            assert a.receive_json()["type"] == b.receive_json()["type"] == "ready"
+            a.send_bytes(pcm("A"))
+            b.send_bytes(pcm("B"))
+            assert b.receive_json()["text"] == "B"
+            b.send_json({"type": "finish"})
+            assert b.receive_json()["type"] == "final"
+            assert b.receive_json()["type"] == "done"
+            assert b.receive()["code"] == 1000
+            assert a.receive_json()["text"] == "AAAAA"
+            a.send_bytes(pcm("A"))
+            a.send_json({"type": "finish"})
+            assert a.receive_json()["type"] == "partial"
+            assert a.receive_json()["text"] == "AAAAA"
+            assert a.receive_json()["duration_ms"] == 400
+            assert a.receive()["code"] == 1000
+        health = api.get("/health").json()
+        assert health["active_sessions"] == 0 and health["forward_batches"]["2"] > 0
+
+
+def test_cancel_while_draining_releases_slot_before_forward_returns(echo):
+    entered, release = Event(), Event()
+    original = echo.forward
+
+    def block(*args):
+        entered.set()
+        assert release.wait(5)
+        return original(*args)
+
+    echo.forward = block
+    with client(echo, max_sessions=1) as api, api.websocket_connect(WS) as ws:
+        try:
+            assert ws.receive_json()["type"] == "ready"
+            ws.send_bytes(pcm("A", length=6400))
+            ws.send_json({"type": "finish"})
+            assert entered.wait(5)
+            ws.send_json({"type": "cancel"})
+            assert ws.receive_json()["type"] == "cancelled"
+            assert ws.receive()["code"] == 1000
+            assert api.get("/health").json()["active_sessions"] == 0
+            with api.websocket_connect(WS) as new:
+                assert new.receive_json()["type"] == "ready"
+                release.set()
+                new.send_bytes(pcm("C", length=220))
+                new.send_json({"type": "finish"})
+                assert new.receive_json()["text"] == "C"
+                assert new.receive_json()["type"] == "done"
+                assert new.receive()["code"] == 1000
+            assert echo.inputs == [3200, 220]
+        finally:
+            release.set()
+
+
+@pytest.mark.parametrize("message", [b"", b"a", b"x" * 32001, "bad JSON", "[]", "{}"])
+def test_protocol_errors(echo, message):
+    with client(echo) as api, api.websocket_connect(WS) as ws:
+        assert ws.receive_json()["type"] == "ready"
+        if isinstance(message, bytes):
+            ws.send_bytes(message)
+            if len(message) == 1:
+                ws.send_json({"type": "finish"})
+        else:
+            ws.send_text(message)
+        assert ws.receive_json()["type"] == "error"
+        assert ws.receive()["code"] == 1008
+        assert api.get("/health").json()["active_sessions"] == 0
+
+
+def test_idle_timeout_and_invalid_fusion(echo):
+    with client(echo, idle_timeout=0.05) as api:
+        with api.websocket_connect(WS + "?fusion_rounds=2") as ws:
+            assert ws.receive_json()["type"] == "error"
+            assert ws.receive()["code"] == 1008
+        with api.websocket_connect(WS) as ws:
+            assert ws.receive_json()["type"] == "ready"
+            assert ws.receive_json()["detail"] == "Idle timeout"
+            assert ws.receive()["code"] == 1008
+        assert api.get("/health").json()["active_sessions"] == 0
+
+
+def test_fusion_uses_full_replay_without_changing_other_sessions(echo):
+    echo.supports_preview_cache = True
+    cfg = replace(DEFAULT_CONFIG, preview_cache=True)
+    with client(echo, config=cfg) as api:
+        with api.websocket_connect(WS + "?fusion_rounds=3") as fusion:
+            assert fusion.receive_json()["preview_cache"] is False
+            with api.websocket_connect(WS) as fast:
+                assert fast.receive_json()["preview_cache"] is True
+                fast.send_json({"type": "cancel"})
+                assert fast.receive_json()["type"] == "cancelled"
+                assert fast.receive()["code"] == 1000
+            fusion.send_json({"type": "cancel"})
+            assert fusion.receive_json()["type"] == "cancelled"
+            assert fusion.receive()["code"] == 1000
+        assert api.get("/health").json()["preview_cache"] is True
+
+
+def test_numeric_output_and_sentence_guard_are_visible_to_clients(echo):
+    cfg = replace(DEFAULT_CONFIG, sentence_guard=True, zh_numbers=True)
+    echo.decode = lambda ids: "十五米" if ids else ""
+    with client(echo, config=cfg) as api:
+        with api.websocket_connect(WS) as ws:
+            ready = ws.receive_json()
+            assert ready["sentence_guard"] and ready["zh_numbers"]
+            ws.send_bytes(pcm())
+            ws.send_json({"type": "finish"})
+            assert ws.receive_json()["text"] == "15米"
+            final = ws.receive_json()
+            assert final["stable_text"] == "15米" and final["final"]
+            assert ws.receive_json()["type"] == "done"
+        assert api.post(HTTP, files={"file": wav()}).json()["text"] == "15米"

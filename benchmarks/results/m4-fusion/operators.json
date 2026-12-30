@@ -1,0 +1,56 @@
+{
+  "device": "Apple M4",
+  "mlx": "0.33.0",
+  "repeats": 30,
+  "layers": 28,
+  "rows": [
+    {
+      "tokens": 1,
+      "max_abs_q_k_v_mlp": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "reference_ms": 6.212,
+      "fused_ms": 6.191,
+      "saved_pct": 0.34
+    },
+    {
+      "tokens": 4,
+      "max_abs_q_k_v_mlp": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "reference_ms": 4.928,
+      "fused_ms": 4.707,
+      "saved_pct": 4.49
+    },
+    {
+      "tokens": 24,
+      "max_abs_q_k_v_mlp": [
+        0.0078125,
+        0.015625,
+        0.0009765625,
+        0.0078125
+      ],
+      "reference_ms": 12.08,
+      "fused_ms": 9.988,
+      "saved_pct": 17.32
+    },
+    {
+      "tokens": 128,
+      "max_abs_q_k_v_mlp": [
+        0.015625,
+        0.0625,
+        0.001953125,
+        0.0
+      ],
+      "reference_ms": 36.239,
+      "fused_ms": 33.044,
+      "saved_pct": 8.82
+    }
+  ]
+}

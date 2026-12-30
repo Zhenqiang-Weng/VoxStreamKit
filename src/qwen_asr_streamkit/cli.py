@@ -18,7 +18,8 @@ from .stream import SAMPLE_RATE, Event, Stream, StreamConfig
 
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Local streaming ASR with Qwen3-ASR-0.6B-hf (mono 16 kHz PCM16)"
+        description="Local streaming ASR with Qwen3-ASR-0.6B-hf (mono 16 kHz PCM16)",
+        epilog="See 'serve --help' for the API or 'pack-mlx --help' for MLX INT8 export.",
     )
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument("input", nargs="?", help="WAV file, or - for stdin raw s16le")
@@ -29,13 +30,59 @@ def parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--backend", choices=["auto", "torch", "mlx"], default="auto")
     p.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
-    p.add_argument("--mlx-bits", type=int, choices=[4, 8], help="quantize the MLX decoder in RAM")
+    p.add_argument("--mlx-bits", type=int, choices=[4, 8], help="MLX decoder weight precision")
+    p.add_argument(
+        "--m4-fusion", action="store_true", help="Fuse Qwen3-ASR-0.6B MLX INT8 operations on M4"
+    )
+    p.add_argument(
+        "--m4-int8-tiles",
+        action="store_true",
+        help="Use interleaved INT8 Metal decoder projections on M4 (implies --m4-fusion)",
+    )
+    p.add_argument(
+        "--m4-compact",
+        action="store_true",
+        help="Share M4 INT8 tiles across prefill and token decoding",
+    )
+    p.add_argument(
+        "--sentence-guard",
+        action="store_true",
+        help="Delay up to two tokens after sentence boundaries",
+    )
+    p.add_argument(
+        "--zh-numbers", action="store_true", help="Render Chinese dates and quantities with digits"
+    )
     p.add_argument("--mlx-cache-mib", type=int, default=128, help="MLX free buffer pool in MiB")
     p.add_argument("--language", default="zh", help="zh, en, yue, ja or an English language name")
     p.add_argument("--context", default="", help="optional hotwords / background")
     p.add_argument("--chunk-ms", type=int, default=StreamConfig.chunk_ms)
     p.add_argument("--window-chunks", type=int, default=StreamConfig.window_chunks)
     p.add_argument("--rollback-tokens", type=int, default=StreamConfig.rollback_tokens)
+    p.add_argument(
+        "--fusion-rounds",
+        type=int,
+        choices=(0, 3, 4, 5),
+        default=0,
+        help="rescore new commitments with the last N raw top-k distributions",
+    )
+    p.add_argument(
+        "--adaptive-rollback",
+        action="store_true",
+        help="delay uncertain commitments by up to four extra tokens",
+    )
+    p.add_argument(
+        "--beam-size",
+        type=int,
+        choices=(1, 2, 3, 4),
+        default=1,
+        help="2..4 enable adaptive rollback and local beam search at confirmation",
+    )
+    p.add_argument(
+        "--draft-tokens",
+        type=int,
+        default=0,
+        help="verify up to N tokens from the previous preview with the new audio (greedy replay)",
+    )
     p.add_argument(
         "--commit-ms",
         type=int,
@@ -95,6 +142,12 @@ def run(args: argparse.Namespace) -> None:
         chunk_ms=args.chunk_ms,
         window_chunks=args.window_chunks,
         rollback_tokens=args.rollback_tokens,
+        fusion_rounds=args.fusion_rounds,
+        adaptive_rollback=args.adaptive_rollback,
+        sentence_guard=args.sentence_guard,
+        zh_numbers=args.zh_numbers,
+        beam_size=args.beam_size,
+        draft_tokens=args.draft_tokens,
         commit_ms=args.commit_ms,
         commit_policy=args.commit_policy,
         max_new_tokens=args.max_new_tokens,
@@ -127,6 +180,9 @@ def run(args: argparse.Namespace) -> None:
         backend=args.backend,
         device=args.device,
         mlx_bits=args.mlx_bits,
+        m4_fusion=args.m4_fusion,
+        m4_int8_tiles=args.m4_int8_tiles,
+        m4_compact=args.m4_compact,
         mlx_cache_mib=args.mlx_cache_mib,
         language=args.language,
         context=args.context,
@@ -173,6 +229,31 @@ def run(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    if sys.argv[1:2] == ["pack-mlx"]:
+        from .backends.mlx_pack import export
+
+        p = argparse.ArgumentParser(
+            prog="qwen-asr-streamkit pack-mlx",
+            description="Export standalone MLX INT8 weights in inference order.",
+        )
+        p.add_argument(
+            "--model", default=os.getenv("QWEN_ASR_STREAMKIT_MODEL", "models/Qwen3-ASR-0.6B-hf")
+        )
+        p.add_argument("--output", required=True, help="New model directory")
+        args = p.parse_args(sys.argv[2:])
+        try:
+            result = export(args.model, args.output)
+        except (ValueError, RuntimeError, OSError) as exc:
+            p.error(str(exc))
+        print(f"{result} ({result.stat().st_size / 2**20:.1f} MiB)")
+        return
+    if sys.argv[1:2] == ["serve"]:
+        try:
+            from .server import main as serve
+        except ModuleNotFoundError as exc:
+            raise SystemExit("Install qwen-asr-streamkit[api] to run the server") from exc
+        serve(sys.argv[2:])
+        return
     p = parser()
     try:
         run(p.parse_args())

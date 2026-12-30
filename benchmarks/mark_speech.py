@@ -23,7 +23,7 @@ def bounds(probabilities):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", choices=["fleurs", "fleurs2"], default="fleurs")
+    parser.add_argument("--source", choices=["fleurs", "fleurs2", "fleurs3"], default="fleurs")
     args = parser.parse_args()
     import onnxruntime as ort
 

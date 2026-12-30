@@ -1,4 +1,5 @@
 from pathlib import Path
+from time import perf_counter
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -7,44 +8,129 @@ from mlx_lm.models.base import create_attention_mask
 from mlx_lm.models.cache import KVCache
 from mlx_lm.models.qwen3 import ModelArgs, Qwen3Model
 
-from ..decoding import Ids, TextKV
+from ..decoding import Ids, LMRequest, TextKV, batch_predictions
 from ..encoder import EncoderCache
 from ..rescore import LogProbs
 from .mlx_audio import AudioTower
 from .qwen import QwenBase
 
 
-class MLXBackend(QwenBase):
-    """Keep the audio encoder in FP16. Optionally quantize the LM in memory."""
+def _top_rows(scores, k):
+    values = scores.astype(mx.float32)
+    ids = mx.argpartition(-values, k - 1, axis=-1)[:, :k]
+    logp = mx.take_along_axis(values, ids, axis=-1) - mx.logsumexp(values, axis=-1, keepdims=True)
+    mx.eval(ids, logp)
+    return tuple(
+        tuple(sorted(zip(tokens, lp, strict=True), key=lambda pair: (-pair[1], pair[0])))
+        for tokens, lp in zip(ids.tolist(), logp.tolist(), strict=True)
+    )
 
-    def __init__(self, path: Path, language: str, context: str, bits: int | None):
+
+class _BranchCache(KVCache):
+    """One forward from a read-only prefix shared by all paths in the batch."""
+
+    def __init__(self, source, offset):
+        super().__init__()
+        self.keys, self.values, self.offset = source.keys, source.values, offset
+
+    def update_and_fetch(self, keys, values):
+        def append(old, new):
+            prefix = old[:, :, : self.offset]
+            prefix = mx.broadcast_to(prefix, (new.shape[0], *prefix.shape[1:]))
+            return mx.concatenate((prefix, new), axis=2)
+
+        return append(self.keys, keys), append(self.values, values)
+
+
+class MLXBackend(QwenBase):
+    """Load HF weights or a prepared FP16 encoder and INT8 language model."""
+
+    supports_preview_cache = True
+
+    def __init__(
+        self,
+        path: Path,
+        language: str,
+        context: str,
+        bits: int | None,
+        *,
+        m4_fusion=False,
+        m4_int8_tiles=False,
+        m4_compact=False,
+        preload=None,
+    ):
+        start = perf_counter()
         super().__init__(path, language, context)
         if bits not in (None, 4, 8):
             raise ValueError("MLX decoder quantization must be 4 or 8 bits")
         args = ModelArgs.from_dict(self.config["text_config"])
         if not args.tie_word_embeddings:
             raise ValueError("This MLX backend expects the tied Qwen3-ASR-0.6B-hf checkpoint")
+        if m4_fusion:
+            from .mlx_m4 import M4Fusion, check_device
+
+            check_device(args, bits)
         # Finish external-disk reads on CPU before submitting conversion kernels.
         # Page faults on slow USB drives can otherwise time out a Metal command.
-        with (path / "model.safetensors").open("rb") as source:
-            weights = mx.load(source, format="safetensors", stream=mx.cpu)
-            mx.eval(weights)
-        audio, text = {}, []
-        for key, array in weights.items():
-            if key.startswith("model.language_model."):
-                text.append((key.removeprefix("model.language_model."), array.astype(mx.float16)))
-            elif key.startswith("model.audio_tower."):
-                audio[key.removeprefix("model.audio_tower.")] = array
-            elif key.startswith("model.multi_modal_projector."):
-                audio[key.replace("model.multi_modal_projector.", "projector.")] = array
-        self.encoder = AudioTower(self.config["audio_config"], audio)
+        ready = perf_counter()
+        self.prepacked = preload is not None
+        packed = None
+        if self.prepacked:
+            from .mlx_pack import unpack
+
+            weights, read_time = preload.result()
+            loaded = perf_counter()
+            audio, text, packed = unpack(weights, self.config)
+        else:
+            with (path / "model.safetensors").open("rb") as source:
+                weights = mx.load(source, format="safetensors", stream=mx.cpu)
+                mx.eval(weights)
+            loaded = perf_counter()
+            read_time = loaded - ready
+            audio, text = {}, []
+            for key, array in weights.items():
+                if key.startswith("model.language_model."):
+                    text.append(
+                        (key.removeprefix("model.language_model."), array.astype(mx.float16))
+                    )
+                elif key.startswith("model.audio_tower."):
+                    audio[key.removeprefix("model.audio_tower.")] = array
+                elif key.startswith("model.multi_modal_projector."):
+                    audio[key.replace("model.multi_modal_projector.", "projector.")] = array
+        self.encoder = AudioTower(
+            self.config["audio_config"], audio, prepared=self.prepacked, batch_cnn=m4_compact
+        )
+        encoded = perf_counter()
         self.lm = Qwen3Model(args)
+        if self.prepacked:
+            # MLX is lazy. Only construct the module schema, then replace every
+            # placeholder before evaluation. No loaded weight is quantized again.
+            nn.quantize(self.lm, group_size=64, bits=8)
         self.lm.load_weights(text, strict=True)
         self.lm.eval()
-        if bits:
+        if bits and not self.prepacked:
             nn.quantize(self.lm, group_size=64, bits=bits)
         mx.eval(self.lm.parameters())
+        decoded = perf_counter()
         self.name = f"mlx/metal/int{bits}" if bits else "mlx/metal/float16"
+        self.fusion = None
+        self.compact = m4_compact
+        if m4_fusion:
+            del weights, audio, text
+            self.fusion = M4Fusion(self.lm, packed, tiles=m4_int8_tiles, compact=m4_compact)
+            self.name += "+m4-fused"
+            if m4_int8_tiles:
+                self.name += "+tiles"
+            if self.compact:
+                self.name += "+compact"
+        self.load_times = dict(
+            setup=ready - start,
+            read=read_time,
+            read_wait=loaded - ready,
+            encoder=encoded - loaded,
+            decoder=decoded - encoded,
+            fusion=perf_counter() - decoded,
+        )
 
     @staticmethod
     def join_audio(parts):
@@ -59,16 +145,145 @@ class MLXBackend(QwenBase):
     def encode_incremental(self, pcm: np.ndarray, state: EncoderCache) -> mx.array:
         return self.encoder(pcm, state)
 
+    def encode_batch(self, requests):
+        parts = self.encoder.batch(requests)
+        # Start the encoder on Metal while Python builds the decoder graph.
+        mx.async_eval(parts)
+        return parts
+
     @staticmethod
     def sync_audio(audio):
         mx.eval(audio)
 
-    def _hidden(self, cache, head, audio, text):
+    def _embeddings(self, head, audio, text):
         embeddings = self.lm.embed_tokens(mx.array(head + text, dtype=mx.int32))
         if audio is not None:
             n = len(head)
             embeddings = mx.concatenate([embeddings[:n], audio, embeddings[n:]])
-        return self.lm(None, cache=cache, input_embeddings=embeddings[None])
+        return embeddings
+
+    def _hidden(self, cache, head, audio, text):
+        return self.lm(
+            None, cache=cache, input_embeddings=self._embeddings(head, audio, text)[None]
+        )
+
+    def _preview_attention(self, attn, req, index, q, k, v):
+        """Insert a rotated text KV span between the new audio prompt and live suffix."""
+        cache = req.cache[index]
+        past = req.preview
+        split = len(req.head) + len(req.audio) + len(self.prompt.after_audio)
+        start = cache.offset + split
+        front, tail = q[:, :, :split], q[:, :, split:]
+        if self.fusion is None:
+            end = start + len(past.ids)
+            old_k, old_v = past.layers[index]
+            old_k = self.shift_keys(old_k, start - past.start)
+            left, right = k[:, :, :split], k[:, :, split:]
+            front, tail = attn.rope(front, offset=cache.offset), attn.rope(tail, offset=end)
+            left, right = attn.rope(left, offset=cache.offset), attn.rope(right, offset=end)
+            k = mx.concatenate((left, old_k, right), axis=2)
+            v = mx.concatenate((v[:, :, :split], old_v, v[:, :, split:]), axis=2)
+        keys, values = cache.update_and_fetch(k, v)
+        # Causal attention is right-aligned. The front cannot see any inserted text.
+        first = mx.fast.scaled_dot_product_attention(
+            front, keys[:, :, :start], values[:, :, :start], scale=attn.scale, mask="causal"
+        )
+        last = mx.fast.scaled_dot_product_attention(
+            tail, keys, values, scale=attn.scale, mask="causal"
+        )
+        return mx.concatenate((first, last), axis=2)
+
+    def forward_batch(self, requests):
+        """Pack live rows for all linear layers, keeping attention and KV per stream.
+
+        A 1-token continuation can join a long prefill without either padding
+        it to the full prefill length or copying every layer's historical KV.
+        """
+        parts = [self._embeddings(r.head, r.audio, r.text + r.draft) for r in requests]
+        masks = [
+            create_attention_mask(x[None], r.cache[0]) for x, r in zip(parts, requests, strict=True)
+        ]
+        spans = []
+        start = 0
+        for x in parts:
+            spans.append(slice(start, start + len(x)))
+            start += len(x)
+        single = self.fusion is not None and len(parts) == 1
+        x = (parts[0] if single else mx.concatenate(parts))[None]
+        total = x.shape[1]
+        predictions = sum(r.predictions for r in requests)
+        trim_last = self.compact and self.fusion is not None and predictions < total
+
+        def suffix(hidden):
+            if single:
+                return hidden[:, -predictions:]
+            return mx.concatenate(
+                [
+                    hidden[:, span.stop - r.predictions : span.stop]
+                    for r, span in zip(requests, spans, strict=True)
+                ],
+                axis=1,
+            )
+
+        kv_spans = spans
+        if self.fusion is not None:
+            from .mlx_m4 import Layout
+
+            layout = Layout(requests, spans, len(self.prompt.after_audio))
+            kv_spans = layout.kv_spans
+        for i, layer in enumerate(self.lm.layers):
+            # Every token needs K/V at every layer. Only the prediction rows
+            # feed the final norm, so skip earlier queries and MLP rows here.
+            last = trim_last and i == len(self.lm.layers) - 1
+            attn = layer.self_attn
+            h = layer.input_layernorm(x)
+            if self.fusion is not None:
+                q, k, v = self.fusion.project(i, attn, h, layout)
+            else:
+                q = attn.q_proj(h).reshape(1, total, attn.n_heads, -1)
+                k = attn.k_proj(h).reshape(1, total, attn.n_kv_heads, -1)
+                v = attn.v_proj(h).reshape(1, total, attn.n_kv_heads, -1)
+                q = attn.q_norm(q).transpose(0, 2, 1, 3)
+                k = attn.k_norm(k).transpose(0, 2, 1, 3)
+                v = v.transpose(0, 2, 1, 3)
+            contexts = []
+            for r, span, kv, mask in zip(requests, spans, kv_spans, masks, strict=True):
+                if single:
+                    query, keys, values = q, k, v
+                else:
+                    query, keys, values = q[:, :, span], k[:, :, kv], v[:, :, kv]
+                if last:
+                    # The fused projection has inserted preview K/V already.
+                    # These suffix queries always follow them. MLX's causal
+                    # mask aligns the last query with the last key.
+                    query = query[:, :, -r.predictions :]
+                    mask = "causal" if r.predictions > 1 else None
+                elif r.preview:
+                    contexts.append(self._preview_attention(attn, r, i, query, keys, values))
+                    continue
+                cache = r.cache[i]
+                if self.fusion is None:
+                    query = attn.rope(query, offset=cache.offset)
+                    keys = attn.rope(keys, offset=cache.offset)
+                keys, values = cache.update_and_fetch(keys, values)
+                contexts.append(
+                    mx.fast.scaled_dot_product_attention(
+                        query, keys, values, scale=attn.scale, mask=mask
+                    )
+                )
+            out = contexts[0] if single else mx.concatenate(contexts, axis=2)
+            out = out.transpose(0, 2, 1, 3)
+            if last:
+                x = suffix(x)
+            project_out = self.fusion.output[i] if self.fusion else attn.o_proj
+            x = x + project_out(out.reshape(1, x.shape[1], -1))
+            h = layer.post_attention_layernorm(x)
+            x = x + (self.fusion.mlp(i, h) if self.fusion else layer.mlp(h))
+        rows = x[0] if trim_last else suffix(x)[0]
+        scores = self.lm.embed_tokens.as_linear(self.lm.norm(rows))
+        return batch_predictions(
+            requests, scores, lambda s: mx.argmax(s, axis=-1).tolist(), _top_rows
+        )
 
     def audio_attention(self, cache, ids: Ids, audio_tokens: int) -> np.ndarray:
         """Consume the old cache once at rollover. Sample only text prediction rows."""
@@ -102,23 +317,42 @@ class MLXBackend(QwenBase):
             parts.append(prob[0, :, :, head:offset])
         return np.array(mx.concatenate(parts, axis=0))
 
+    def verify_draft(self, cache, head, audio, text, draft, *, top_k=0):
+        if self.fusion is not None:
+            return self.forward_batch([LMRequest(cache, head, audio, text, draft, top_k)])[0]
+        hidden = self._hidden(cache, head, audio, text + draft)
+        # The hidden state just before each proposal predicts it. One batched
+        # output projection and host sync replace several autoregressive calls.
+        scores = self.lm.embed_tokens.as_linear(hidden[0, -len(draft) - 1 :])
+        if top_k:
+            return _top_rows(scores, top_k)
+        return tuple(mx.argmax(scores, axis=-1).tolist())
+
+    def _branches(self, cache, offset, paths, anchor=()):
+        fork = [_BranchCache(c, offset) for c in cache]
+        ids = mx.array([p + anchor[:-1] for p in paths], dtype=mx.int32)
+        hidden = self.lm(ids, cache=fork)
+        return self.lm.embed_tokens.as_linear(hidden[:, -max(1, len(anchor)) :])
+
+    def branch_next(self, cache, offset, paths, width):
+        return _top_rows(self._branches(cache, offset, paths)[:, -1], width)
+
+    def branch_score(self, cache, offset, paths, anchor):
+        scores = self._branches(cache, offset, paths, anchor).astype(mx.float32)
+        ids = mx.broadcast_to(mx.array(anchor)[None, :, None], (*scores.shape[:2], 1))
+        lp = mx.take_along_axis(scores, ids, axis=-1)[..., 0] - mx.logsumexp(scores, axis=-1)
+        return mx.sum(lp, axis=-1).tolist()
+
     def forward(
         self, cache: list[KVCache], head: Ids, audio: mx.array | None, text: Ids, *, top_k=0
     ) -> int | LogProbs:
+        if self.fusion is not None:
+            return self.forward_batch([LMRequest(cache, head, audio, text, top_k=top_k)])[0]
         hidden = self._hidden(cache, head, audio, text)
         # Project only the last position, even on a long text prefill.
         scores = self.lm.embed_tokens.as_linear(hidden[:, -1])
         if top_k:
-            values = scores[0].astype(mx.float32)
-            ids = mx.argpartition(-values, top_k - 1)[:top_k]
-            logp = values[ids] - mx.logsumexp(values)
-            mx.eval(ids, logp)
-            return tuple(
-                sorted(
-                    zip(ids.tolist(), logp.tolist(), strict=True),
-                    key=lambda pair: (-pair[1], pair[0]),
-                )
-            )
+            return _top_rows(scores, top_k)[0]
         return int(mx.argmax(scores).item())
 
     def crop(self, cache: list[KVCache], length: int) -> None:
@@ -130,13 +364,13 @@ class MLXBackend(QwenBase):
     @staticmethod
     def snapshot(cache: list[KVCache], start: int, ids: Ids) -> TextKV:
         end = start + len(ids)
-        if any(layer.offset != end for layer in cache):
+        if any(layer.offset < end for layer in cache):
             raise ValueError("Text positions and MLX cache disagree")
         pairs = [
             (mx.contiguous(c.keys[..., start:end, :]), mx.contiguous(c.values[..., start:end, :]))
             for c in cache
         ]
-        mx.eval(pairs)
+        mx.async_eval(pairs)
         return TextKV(start, ids, pairs)
 
     def shift_keys(self, keys: mx.array, delta: int) -> mx.array:

@@ -1,0 +1,53 @@
+{
+  "backend": "mlx/metal/int8",
+  "stagger_ms": 1000,
+  "chunk_ms": 200,
+  "commit_ms": 1000,
+  "max_batch_size": 1,
+  "batch_wait_ms": 3.0,
+  "fusion_rounds": 0,
+  "steps": 405,
+  "late": 28,
+  "p50_ms": 133.7,
+  "p95_ms": 205.06,
+  "streams": [
+    {
+      "stream": 0,
+      "seconds": 27.15,
+      "segments": 2,
+      "steps": 135,
+      "late": 12,
+      "p50_ms": 117.63,
+      "p95_ms": 208.01,
+      "max_ms": 399.77,
+      "finish_lag_ms": 64.76
+    },
+    {
+      "stream": 1,
+      "seconds": 27.15,
+      "segments": 2,
+      "steps": 135,
+      "late": 7,
+      "p50_ms": 136.95,
+      "p95_ms": 196.73,
+      "max_ms": 362.64,
+      "finish_lag_ms": 55.36
+    },
+    {
+      "stream": 2,
+      "seconds": 27.15,
+      "segments": 2,
+      "steps": 135,
+      "late": 9,
+      "p50_ms": 144.78,
+      "p95_ms": 206.17,
+      "max_ms": 219.16,
+      "finish_lag_ms": 76.77
+    }
+  ],
+  "forward_batches": {
+    "1": 870
+  },
+  "mixed_batches": 0,
+  "live_after": 0
+}

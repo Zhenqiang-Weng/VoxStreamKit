@@ -5,11 +5,19 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoProcessor, DynamicCache, Qwen3ASRForConditionalGeneration
 
-from ..decoding import Ids, TextKV
+from ..decoding import Ids, TextKV, batch_predictions
 from ..encoder import EncoderCache
 from ..rescore import LogProbs
 from ..stream import SAMPLE_RATE
 from .qwen import QwenBase
+
+
+def _top_rows(scores, k):
+    values, ids = torch.topk(scores.float().log_softmax(-1), k)
+    return tuple(
+        tuple(sorted(zip(tokens, lp, strict=True), key=lambda pair: (-pair[1], pair[0])))
+        for tokens, lp in zip(ids.tolist(), values.tolist(), strict=True)
+    )
 
 
 class TorchBackend(QwenBase):
@@ -74,6 +82,60 @@ class TorchBackend(QwenBase):
         return embeddings.unsqueeze(0)
 
     @torch.inference_mode()
+    def forward_batch(self, requests):
+        """One LM pass, with independent causal histories and absolute token positions."""
+        lengths = [r.cache.get_seq_length() for r in requests]
+        past = max(lengths)
+        merged = self.new_cache()
+        if past:
+            longest = requests[lengths.index(past)]
+            for i, layer in enumerate(merged.layers):
+
+                def stack(name, index=i):
+                    template = getattr(longest.cache.layers[index], name)
+                    return torch.cat(
+                        [
+                            F.pad(getattr(r.cache.layers[index], name), (0, 0, past - n, 0))
+                            if n
+                            else torch.zeros_like(template)
+                            for r, n in zip(requests, lengths, strict=True)
+                        ]
+                    )
+
+                layer.update(stack("keys"), stack("values"))
+        parts = [self._embeddings(r.head, r.audio, r.text + r.draft)[0] for r in requests]
+        sizes = [len(x) for x in parts]
+        x = torch.nn.utils.rnn.pad_sequence(parts, batch_first=True)
+        offsets = torch.tensor(lengths, device=self.device)[:, None]
+        columns = torch.arange(past + x.shape[1], device=self.device)[None]
+        mask = (columns >= past - offsets) & (
+            columns < past + torch.tensor(sizes, device=self.device)[:, None]
+        )
+        positions = offsets + torch.arange(x.shape[1], device=self.device)[None]
+        out = self.model.model(
+            inputs_embeds=x,
+            attention_mask=mask,
+            position_ids=positions,
+            cache=merged,
+            use_cache=True,
+            return_dict=True,
+        )
+        rows = torch.cat(
+            [
+                out.last_hidden_state[i, n - r.predictions : n]
+                for i, (r, n) in enumerate(zip(requests, sizes, strict=True))
+            ]
+        )
+        scores = self.model.lm_head(rows)
+        for i, (r, n) in enumerate(zip(requests, sizes, strict=True)):
+            for target, layer in zip(r.cache.layers, merged.layers, strict=True):
+                target.update(
+                    layer.keys[i : i + 1, :, past : past + n],
+                    layer.values[i : i + 1, :, past : past + n],
+                )
+        return batch_predictions(requests, scores, lambda s: s.argmax(dim=-1).tolist(), _top_rows)
+
+    @torch.inference_mode()
     def audio_attention(self, cache, ids: Ids, audio_tokens: int) -> np.ndarray:
         """Reconstruct a few causal QK rows only when retiring the old cache."""
         from transformers.masking_utils import create_causal_mask
@@ -125,6 +187,43 @@ class TorchBackend(QwenBase):
         return torch.cat(parts, dim=0).cpu().numpy()
 
     @torch.inference_mode()
+    def verify_draft(self, cache, head, audio, text, draft, *, top_k=0):
+        out = self.model(
+            inputs_embeds=self._embeddings(head, audio, text + draft),
+            cache=cache,
+            use_cache=True,
+            logits_to_keep=len(draft) + 1,
+        )
+        if top_k:
+            return _top_rows(out.logits[0], top_k)
+        return tuple(out.logits[0].argmax(dim=-1).tolist())
+
+    def _branches(self, cache, offset, paths, anchor=()):
+        fork = self.new_cache()
+        for layer, old in zip(fork.layers, cache.layers, strict=True):
+            layer.update(
+                old.keys[:, :, :offset].expand(len(paths), -1, -1, -1),
+                old.values[:, :, :offset].expand(len(paths), -1, -1, -1),
+            )
+        ids = torch.tensor([p + anchor[:-1] for p in paths], device=self.device)
+        return self.model(
+            inputs_embeds=self.model.get_input_embeddings()(ids),
+            cache=fork,
+            use_cache=True,
+            logits_to_keep=max(1, len(anchor)),
+        ).logits
+
+    @torch.inference_mode()
+    def branch_next(self, cache, offset, paths, width):
+        return _top_rows(self._branches(cache, offset, paths)[:, -1], width)
+
+    @torch.inference_mode()
+    def branch_score(self, cache, offset, paths, anchor):
+        scores = self._branches(cache, offset, paths, anchor).float().log_softmax(-1)
+        ids = torch.tensor(anchor, device=self.device)[None, :, None].expand(len(paths), -1, -1)
+        return scores.gather(-1, ids).sum((1, 2)).tolist()
+
+    @torch.inference_mode()
     def forward(
         self, cache: DynamicCache, head: Ids, audio: torch.Tensor | None, text: Ids, *, top_k=0
     ) -> int | LogProbs:
@@ -135,13 +234,13 @@ class TorchBackend(QwenBase):
             logits_to_keep=1,
         )
         if top_k:
-            values, ids = torch.topk(out.logits[0, -1].float().log_softmax(0), top_k)
-            return tuple(zip(ids.tolist(), values.tolist(), strict=True))
+            return _top_rows(out.logits[:, -1], top_k)[0]
         return int(out.logits[0, -1].argmax().item())
 
     @torch.inference_mode()
     def crop(self, cache: DynamicCache, length: int) -> None:
-        cache.crop(length - cache.get_seq_length())
+        if length != cache.get_seq_length():
+            cache.crop(length - cache.get_seq_length())
         if cache.get_seq_length() != length:
             raise RuntimeError("Unexpected Qwen cache length after crop")
 

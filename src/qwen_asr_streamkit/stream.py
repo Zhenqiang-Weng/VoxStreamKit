@@ -1,13 +1,17 @@
 """One stream owns one bounded audio buffer and one decoder KV cache."""
 
+from collections import deque
 from dataclasses import dataclass, replace
 from math import exp
 from time import perf_counter
 
 import numpy as np
 
-from .decoding import Backend, Decoder, Ids
+from .beam import LocalReview
+from .decoding import Backend, Decoder, Ids, run_steps
+from .fusion import FusionDecision, FusionStats, PosteriorFusion
 from .handoff import Boundaries, Handoff, select_suffix
+from .numbers_zh import format_numbers
 from .rescore import Revision, TailScorer
 
 SAMPLE_RATE = 16_000
@@ -34,8 +38,48 @@ class StreamConfig:
     attention_coverage: float = 0.90
     commit_policy: str = "rollback"
     commit_ms: int | None = None
+    draft_tokens: int = 0
+    adaptive_rollback: bool = False
+    beam_size: int = 1
+    fusion_rounds: int = 0
+    preview_cache: bool = False
+    sentence_guard: bool = False
+    zh_numbers: bool = False
+
+    @property
+    def review_enabled(self):
+        return self.adaptive_rollback or self.beam_size > 1
 
     def __post_init__(self):
+        if self.preview_cache and (
+            self.commit_policy != "rollback"
+            or self.fusion_rounds
+            or self.review_enabled
+            or self.hotwords
+            or self.rescore
+            or self.text_kv != "replay"
+            or self.encoder_cache != "exact"
+            or self.commit_ms is None
+            or self.commit_ms <= self.chunk_ms
+            or self.chunk_ms < 80
+            or self.commit_ms % 1000
+            or (self.chunk_ms * self.window_chunks) % self.commit_ms
+        ):
+            raise ValueError("Preview caching needs aligned confirmations and exact greedy replay")
+        if self.fusion_rounds not in (0, 3, 4, 5):
+            raise ValueError("fusion_rounds must be 0, 3, 4 or 5")
+        if self.fusion_rounds and (
+            self.rescore or self.hotwords or self.text_kv != "replay" or self.beam_size > 1
+        ):
+            raise ValueError("Fusion uses text replay and cannot combine multiple suffix scorers")
+        if self.beam_size not in (1, 2, 3, 4):
+            raise ValueError("beam_size must be 1, 2, 3 or 4")
+        if self.review_enabled and (
+            self.text_kv != "replay" or self.rescore or self.hotwords or not self.rollback_tokens
+        ):
+            raise ValueError("Adaptive rollback needs replay, a mutable tail and no tail scorer")
+        if self.draft_tokens < 0:
+            raise ValueError("draft_tokens must be nonnegative")
         if self.chunk_ms <= 0 or self.window_chunks < 1 or self.max_new_tokens < 1:
             raise ValueError("chunk_ms, window_chunks and max_new_tokens must be positive")
         if self.encoder_cache not in ("off", "exact", "block"):
@@ -88,6 +132,13 @@ class Stats:
     replayed_audio: int
     evicted_audio: int
     prior_hits: int
+    draft_tokens: int = 0
+    accepted_tokens: int = 0
+    extra_rollback: int = 0
+    beam_searched: bool = False
+    beam_changed: bool = False
+    beam_ms: float = 0.0
+    fusion: FusionStats | None = None
 
 
 @dataclass(frozen=True)
@@ -110,6 +161,14 @@ class Stream:
     def __init__(self, backend: Backend, config: StreamConfig = StreamConfig()):
         self.backend = backend
         self.config = config
+        if config.preview_cache and not getattr(backend, "supports_preview_cache", False):
+            raise ValueError("Preview caching requires MLX")
+        if config.fusion_rounds and not hasattr(backend, "branch_score"):
+            raise ValueError("This backend does not support candidate fusion")
+        if config.beam_size > 1 and not all(
+            hasattr(backend, method) for method in ("branch_next", "branch_score")
+        ):
+            raise ValueError("This backend does not support local beam search")
         if config.eviction == "attention" and not hasattr(backend, "audio_attention"):
             raise ValueError("This backend does not support attention eviction")
         self._words = tuple(dict.fromkeys(backend.encode_text(w.strip()) for w in config.hotwords))
@@ -129,9 +188,19 @@ class Stream:
         self._prefix: Ids = ()
         self._decoder: Decoder | None = None
         self._last: Event | None = None
+        self._previews: deque[Ids] = deque(maxlen=3)
+
+    @property
+    def last_fusion_decision(self) -> FusionDecision | None:
+        """Candidate considered on the latest live update, without storing it in trace files."""
+        if self._decoder is not None and self._decoder.fusion:
+            return self._decoder.fusion.last_decision
+        return None
 
     def tail_probabilities(self) -> dict[int, tuple[tuple[int, float], ...]]:
-        """Snapshot raw top-k probabilities by current token position, including EOS."""
+        """Raw top-k probabilities at current positions. The tail scorer also includes EOS."""
+        if self._decoder is not None and self._decoder.fusion:
+            return self._decoder.fusion.probabilities()
         if self._decoder is None or self._decoder.scorer is None:
             return {}
         return {
@@ -141,6 +210,20 @@ class Stream:
 
     def feed(self, samples: np.ndarray) -> list[Event]:
         """Accept any number of mono 16 kHz float samples or signed int16 samples."""
+        return run_steps(self.backend, self.feed_steps(samples))
+
+    def _display(self, event):
+        # The prompt, drafts and overlap alignment always use the raw model text.
+        if not self.config.zh_numbers:
+            return event
+        return replace(
+            event,
+            text=format_numbers(event.text),
+            stable_text=format_numbers(event.stable_text, stable=not event.final),
+        )
+
+    def feed_steps(self, samples: np.ndarray):
+        """Cooperative driver, suspended at encoder and LM forward boundaries."""
         if self._closed:
             raise RuntimeError("Stream is closed")
         samples = np.asarray(samples)
@@ -168,16 +251,20 @@ class Stream:
             self._active += count
             samples = samples[count:]
             if self._filled % self._chunk == 0:
-                events.append(self._infer(final=not self._keep and self._active == self._capacity))
-        return events
+                final = not self._keep and self._active == self._capacity
+                events.append((yield from self._infer(final=final)))
+        return [self._display(event) for event in events]
 
     def finish(self) -> list[Event]:
         """Drain once. Optional rescoring may run a competing suffix even on a full chunk."""
+        return run_steps(self.backend, self.finish_steps())
+
+    def finish_steps(self):
         if self._closed:
             return []
         self._closed = True
-        if self._filled % self._chunk:
-            return [self._infer(final=True)]
+        if self._filled % self._chunk or (self._decoder and self._decoder.approximate):
+            return [self._display((yield from self._infer(final=True)))]
         if self._last is None or self._last.final:
             return []
         ids, revision = self._last.token_ids, None
@@ -186,14 +273,16 @@ class Stream:
         self._decoder = None
         text = self.backend.decode(ids[self._hidden :]).rstrip("\ufffd")
         return [
-            replace(
-                self._last,
-                final=True,
-                text=text,
-                stable_text=text,
-                stats=None,
-                token_ids=ids,
-                revision=revision,
+            self._display(
+                replace(
+                    self._last,
+                    final=True,
+                    text=text,
+                    stable_text=text,
+                    stats=None,
+                    token_ids=ids,
+                    revision=revision,
+                )
             )
         ]
 
@@ -217,6 +306,7 @@ class Stream:
             last, text=last.stable_text, token_ids=self._prefix, final=True, stats=None
         )
         self._prefix = self._prefix[cut:]
+        self._previews.clear()
         self._hidden = len(self._prefix)
         decoder.rollover(keep)
         self._active = keep * self._window.size
@@ -224,7 +314,7 @@ class Stream:
         elapsed = round((perf_counter() - start) * 1000, 3)
         return replace(previous, handoff=Handoff(keep, cut, mass, reason, elapsed))
 
-    def _infer(self, *, final: bool) -> Event:
+    def _infer(self, *, final: bool):
         start = perf_counter()
         seal = final or self._filled == self._window.size
         prefix = self._prefix
@@ -247,10 +337,39 @@ class Stream:
                 profile=self.config.profile,
                 keep_windows=self._keep,
                 scorer=scorer,
+                preview_cache=self.config.preview_cache,
+                fusion=PosteriorFusion(self.config.fusion_rounds, self.config.top_k)
+                if self.config.fusion_rounds
+                else None,
+            )
+        draft: Ids = ()
+        last = self._last
+        if (
+            self.config.draft_tokens
+            and last is not None
+            and last.segment == self._segment
+            and not last.final
+            and last.token_ids[: len(prefix)] == prefix
+        ):
+            draft = last.token_ids[len(prefix) : len(prefix) + self.config.draft_tokens]
+        review = None
+        confirm = final or self._total % self._commit == 0
+        if self.config.review_enabled and confirm:
+            review = LocalReview(
+                self.config.beam_size,
+                self.config.rollback_tokens,
+                tuple(p[len(prefix) :] for p in self._previews if p[: len(prefix)] == prefix),
+                final,
             )
         try:
-            step = self._decoder.step(
-                self._window[: self._filled], prefix, self.config.max_new_tokens, seal=seal
+            step = yield from self._decoder.steps(
+                self._window[: self._filled],
+                prefix,
+                self.config.max_new_tokens,
+                seal=seal,
+                draft=draft,
+                review=review,
+                commit_rollback=(0 if final else self.config.rollback_tokens) if confirm else None,
             )
         except Exception:
             # The backend may already have mutated its per-layer caches.
@@ -269,7 +388,7 @@ class Stream:
             # Preview only. Do not condition the next update on this hypothesis.
             cut = len(prefix)
         else:
-            cut = max(len(prefix), len(ids) - self.config.rollback_tokens)
+            cut = max(len(prefix), len(ids) - self.config.rollback_tokens - step.extra_rollback)
         if not final and self.config.commit_policy == "agreement" and cut > len(prefix):
             # Fast previews can revise even tokens outside the rollback tail.
             # Only commit a prefix supported by two updates in the same segment.
@@ -282,10 +401,27 @@ class Stream:
                     if ids[i] != previous.token_ids[i]:
                         cut = i
                         break
+        held = 0
+        if not final and self.config.sentence_guard and cut > len(prefix):
+            # A new sentence may initially have too little right context to
+            # resolve its opening words. Hold at most two tokens after a stop.
+            for count in (1, 2):
+                j = cut - count
+                if j < max(1, len(prefix)):
+                    break
+                if self.backend.decode(ids[j - 1 : j]).endswith(("。", "！", "？", "!", "?")):
+                    held = count
+                    cut = j
+                    break
         # A byte-level BPE boundary can bisect a UTF-8 character.
         while cut > len(prefix) and self.backend.decode(ids[:cut]).endswith("\ufffd"):
             cut -= 1
         self._prefix = ids[:cut]
+        if self.config.review_enabled:
+            if final:
+                self._previews.clear()
+            else:
+                self._previews.append(ids)
         stable = text if final else self.backend.decode(self._prefix[self._hidden :])
         if self._keep and seal and not final:
             self._boundaries.record(self.backend.decode(ids))
@@ -305,6 +441,13 @@ class Stream:
             step.replayed_audio,
             step.evicted_audio,
             step.prior_hits,
+            step.draft_tokens,
+            step.accepted_tokens,
+            step.extra_rollback + held,
+            step.beam_searched,
+            step.beam_changed,
+            step.beam_ms,
+            step.fusion,
         )
         self._last = Event(
             self._segment,

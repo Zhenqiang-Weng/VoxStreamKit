@@ -377,3 +377,144 @@ def test_commit_clock_uses_new_audio_only_across_overlap():
 def test_invalid_commit_interval(interval):
     with pytest.raises(ValueError, match="commit_ms"):
         StreamConfig(chunk_ms=500, commit_ms=interval)
+
+
+class DraftSpy(Spy):
+    """Return scripted greedy predictions, including garbage after a mismatch."""
+
+    def __init__(self, *outputs):
+        super().__init__(*outputs)
+        self.drafts = []
+        self.resumed = []
+
+    def verify_draft(self, cache, head, audio, text, draft):
+        assert self.caches[-1] is cache
+        cache.extend((*head, *audio[:, 0], *text, *draft))
+        self.drafts.append(draft)
+        self.output = iter(next(self.script))
+        values = []
+        for i in range(len(draft) + 1):
+            token = next(self.output, 0)
+            values.append(token)
+            if i < len(draft) and token != draft[i]:
+                values.extend([ord("X")] * (len(draft) - i))
+                break
+        return tuple(values)
+
+    def forward(self, cache, head, audio, text):
+        if audio is None and self.drafts:
+            self.resumed.append(tuple(cache))
+        return super().forward(cache, head, audio, text)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "accepted"),
+    [(b"abcde", 4), (b"abcd", 4), (b"axz", 1), (b"ab", 2), (b"x", 0), (b"", 0)],
+)
+def test_draft_mismatch_eos_and_cache_rollback(suffix, accepted):
+    backend = DraftSpy(b"abcd", suffix)
+    cfg = StreamConfig(rollback_tokens=4, draft_tokens=8)
+    stream = Stream(backend, cfg)
+    first, second = stream.feed(np.zeros(32000))
+    assert first.stats.draft_tokens == 0
+    assert second.token_ids == tuple(suffix)
+    assert (second.stats.draft_tokens, second.stats.accepted_tokens) == (4, accepted)
+    if len(suffix) > accepted:
+        assert backend.resumed[0] == (1, 2, 101, 102, 3, 4, *suffix[:accepted])
+    assert backend.caches == [[1, 2, 101, 102]]
+    assert stream.finish()[0].text == suffix.decode()
+
+
+def test_draft_only_replays_unconfirmed_suffix_and_never_crosses_a_handoff():
+    backend = DraftSpy(b"abcd", b"cd!", b"a")
+    cfg = StreamConfig(rollback_tokens=2, draft_tokens=8, segment_ms=2000, overlap_ms=1000)
+    stream = Stream(backend, cfg)
+    events = stream.feed(np.zeros(48000))
+    assert events[0].stable_text == "ab"
+    assert events[1].text == "abcd!"
+    assert backend.drafts == [tuple(b"cd")]
+    assert events[-1].segment == 1 and events[-1].stats.draft_tokens == 0
+    assert events[-1].stats.replayed_audio > 0
+
+
+def test_draft_caps_proposal_length_and_preserves_token_budget():
+    model = DraftSpy(b"abc", b"abc!")
+    config = StreamConfig(rollback_tokens=2, commit_ms=2000, draft_tokens=8, max_new_tokens=3)
+    first, second = Stream(model, config).feed(np.zeros(32000))
+    assert first.stats.limit_hit and second.stats.limit_hit
+    assert model.drafts == [tuple(b"ab")]
+    assert second.token_ids == tuple(b"abc")
+    assert second.stats.generated_tokens == 3 and second.stats.accepted_tokens == 2
+
+
+def test_draft_falls_back_for_plain_backend_and_preserves_joint_commit_clock():
+    cfg = StreamConfig(
+        chunk_ms=200, window_chunks=5, commit_ms=1000, draft_tokens=8, rollback_tokens=1
+    )
+    scripts = [b"hi", b"hi", b"ho", b"how", b"how?"]
+    plain = Stream(Spy(*scripts), cfg).feed(np.zeros(16000))
+    model = DraftSpy(*scripts)
+    verified = Stream(model, cfg).feed(np.zeros(16000))
+    assert [x.token_ids for x in verified] == [x.token_ids for x in plain]
+    assert [x.stable_text for x in verified] == ["", "", "", "", "how"]
+    assert all(x.stats.draft_tokens == 0 for x in plain)
+    assert len(model.drafts) == 4
+    with pytest.raises(ValueError, match="draft_tokens"):
+        StreamConfig(draft_tokens=-1)
+
+
+def test_preview_boundary_finish_recomputes_full_audio_and_never_publishes_draft(echo):
+    echo.supports_preview_cache = True
+
+    def encode(pcm, state):
+        # Force an obvious wrong preview. The final result must run on fresh history.
+        keys = np.zeros((1, 1, 1, 2))
+        state.attention(0, keys, keys, np.concatenate)
+        state.blocks = np.zeros(1)
+        return np.array([[ord("X" if state.kv_hits else "B")]])
+
+    echo.encode_incremental = encode
+    cfg = StreamConfig(chunk_ms=200, window_chunks=20, commit_ms=1000, preview_cache=True)
+    stream = Stream(echo, cfg)
+    events = stream.feed(np.ones(19200))
+    assert events[-2].text == "B"
+    assert events[-1].text == "X" and events[-1].stats.cached_encoder_kv == 1
+    (final,) = stream.finish()
+    assert final.end_ms == events[-1].end_ms == 1200
+    assert final.final and final.stable_text == final.text == "B"
+    assert final.stats.cached_encoder_kv == 0 and stream.finish() == []
+
+
+def test_sentence_guard_retries_opening_without_rewriting_published_text():
+    backend = Spy(b"yes!no..", b"new words")
+    s = Stream(backend, StreamConfig(sentence_guard=True, rollback_tokens=2))
+    first, second = s.feed(np.zeros(32000))
+    assert first.text == "yes!no.." and first.stable_text == "yes!"
+    assert first.stats.extra_rollback == 2
+    assert second.text == "yes!new words" and second.stable_text == "yes!new wor"
+    assert backend.prefills[1][-4:] == list(b"yes!")
+    assert s.finish()[0].stable_text == second.text
+
+
+def test_guard_releases_sentence_after_context_and_on_finish():
+    backend = Spy(tuple(map(ord, "你好。开始。")), tuple(map(ord, "再出发。")))
+    backend.decode = lambda ids: "".join(map(chr, ids))
+    stream = Stream(backend, StreamConfig(sentence_guard=True, rollback_tokens=1))
+    first, second = stream.feed(np.zeros(32000))
+    assert (first.stable_text, second.stable_text) == ("你好。", "你好。再出发")
+    assert stream.finish()[0].text == "你好。再出发。"
+
+
+@pytest.mark.parametrize("trailing", [0, 400])
+def test_zh_numbers_never_change_decoder_tokens_or_publish_partial_digits(trailing):
+    backend = Spy("到二零一一".encode(), "一年八月".encode(), "月".encode())
+    cfg = StreamConfig(zh_numbers=True, rollback_tokens=3)
+    stream = Stream(backend, cfg)
+    a, b = stream.feed(np.zeros(32000 + trailing))
+    assert a.stable_text == "到"
+    assert b.text == "到2011年8月" and b.stable_text == "到2011年"
+    assert b.text.startswith(a.stable_text)
+    assert backend.decode(b.token_ids) == "到二零一一年八月"
+    assert bytes(backend.prefills[1][-12:]).decode() == "到二零一"
+    (final,) = stream.finish()
+    assert final.stable_text == final.text == b.text

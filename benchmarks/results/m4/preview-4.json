@@ -1,0 +1,83 @@
+{
+  "backend": "mlx/metal/int8",
+  "stagger_ms": 1333,
+  "chunk_ms": 200,
+  "commit_ms": 1000,
+  "max_batch_size": 4,
+  "batch_wait_ms": 1.0,
+  "fusion_rounds": 0,
+  "preview_cache": true,
+  "preview_p95_ms": 140.77,
+  "confirm_p95_ms": 193.4,
+  "encoder_batches": {
+    "1": 318,
+    "2": 113
+  },
+  "steps": 540,
+  "late": 8,
+  "p50_ms": 58.21,
+  "p95_ms": 150.36,
+  "p99_ms": 214.09,
+  "streams": [
+    {
+      "stream": 0,
+      "seconds": 27.15,
+      "segments": 2,
+      "steps": 135,
+      "late": 3,
+      "revisions": 46,
+      "p50_ms": 59.92,
+      "p95_ms": 153.62,
+      "outside_p95_ms": 10.21,
+      "max_ms": 280.13,
+      "finish_lag_ms": 120.78
+    },
+    {
+      "stream": 1,
+      "seconds": 27.15,
+      "segments": 2,
+      "steps": 135,
+      "late": 2,
+      "revisions": 57,
+      "p50_ms": 49.53,
+      "p95_ms": 158.11,
+      "outside_p95_ms": 14.08,
+      "max_ms": 238.11,
+      "finish_lag_ms": 79.64
+    },
+    {
+      "stream": 2,
+      "seconds": 27.15,
+      "segments": 2,
+      "steps": 135,
+      "late": 1,
+      "revisions": 78,
+      "p50_ms": 55.43,
+      "p95_ms": 126.71,
+      "outside_p95_ms": 34.3,
+      "max_ms": 228.3,
+      "finish_lag_ms": 116.87
+    },
+    {
+      "stream": 3,
+      "seconds": 27.15,
+      "segments": 2,
+      "steps": 135,
+      "late": 2,
+      "revisions": 83,
+      "p50_ms": 73.17,
+      "p95_ms": 172.16,
+      "outside_p95_ms": 9.71,
+      "max_ms": 218.92,
+      "finish_lag_ms": 63.88
+    }
+  ],
+  "forward_batches": {
+    "1": 616,
+    "2": 227,
+    "3": 42,
+    "4": 7
+  },
+  "mixed_batches": 98,
+  "live_after": 0
+}

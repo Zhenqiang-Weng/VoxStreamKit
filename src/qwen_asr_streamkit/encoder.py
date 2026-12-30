@@ -18,6 +18,15 @@ class EncoderCache:
     mel_hits: int = 0
     cnn_hits: int = 0
     kv_hits: int = 0
+    capture: bool = False
+
+    def preview(self, refresh: bool):
+        """Use the last full confirmation only until the next exact encoder pass."""
+        self.capture = refresh and not self.commit
+        if refresh or self.commit:
+            self.layers.clear()
+        elif self.layers:
+            self.kv_hits = self.layers[0][0].shape[-2]
 
     def begin(self, samples: np.ndarray, seal: bool) -> np.ndarray:
         self.mel_hits = self.cnn_hits = self.kv_hits = 0
@@ -33,36 +42,44 @@ class EncoderCache:
             self.processed = samples.size
         return remaining
 
-    def convolution(self, blocks: np.ndarray, compute, concatenate):
-        """Run only changed CNN blocks. Compare AFTER global mel clipping and padding."""
-        if self.mode != "exact":
-            return compute(blocks)
+    def unchanged_blocks(self, blocks: np.ndarray) -> int:
+        """Compare AFTER global mel clipping and padding, before batching changed blocks."""
         n = 0
-        if self.blocks is not None:
+        if self.mode == "exact" and self.blocks is not None:
             for old, new in zip(self.blocks, blocks, strict=False):
                 if not np.array_equal(old, new):
                     break
                 n += 1
+        return n
+
+    def merge_convolution(self, blocks, n, suffix, concatenate):
+        if self.mode != "exact":
+            return suffix
         self.cnn_hits = n
-        if n == 0:
-            out = compute(blocks)
+        if not n:
+            out = suffix
         elif n == len(blocks):
             out = self.cnn[:n]
         else:
-            out = concatenate([self.cnn[:n], compute(blocks[n:])])
+            out = concatenate([self.cnn[:n], suffix])
         self.blocks = blocks.copy()
         self.cnn = out
         return out
 
+    def convolution(self, blocks: np.ndarray, compute, concatenate):
+        n = self.unchanged_blocks(blocks)
+        suffix = compute(blocks[n:]) if n < len(blocks) else None
+        return self.merge_convolution(blocks, n, suffix, concatenate)
+
     def attention(self, index: int, keys, values, concatenate):
         """Block-causal attention. Old keys/values are read-only on preview updates."""
-        if self.mode != "block":
+        if self.mode != "block" and not (self.capture or self.kv_hits):
             return keys, values
         if index < len(self.layers):
             old_k, old_v = self.layers[index]
             keys = concatenate([old_k, keys], -2)
             values = concatenate([old_v, values], -2)
-        if self.commit:
+        if self.commit or self.capture:
             if index == len(self.layers):
                 self.layers.append((keys, values))
             else:

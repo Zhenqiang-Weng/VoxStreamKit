@@ -54,6 +54,54 @@ M4 上单路低延迟显示可用 200 ms。需要留出更多算力给其他程�
 
 在上述命令后加 `--eviction attention --attention-coverage 0.90` 可试用按注意力选取重叠长度。保留区间以完整编码窗口为单位，以上配置可选 4 或 8 秒。仅在换窗时分析即将退役的解码器缓存，保留最近连续音频和对应文字。可用证据不足时保留整个重叠区间。`handoff` 会报告实际保留的窗口数、各窗口的注意力占比、决策原因和这一步的耗时。默认值 `fixed` 维持以前的固定重叠。
 
+### 批量验证上一轮的句尾
+
+用 `--draft-tokens 8` 可以在一次前向计算中检查上一轮未确认的最多 8 个 token。Python 使用 `StreamConfig(draft_tokens=8, ...)`。默认值 0 保留逐 token 解码。
+
+~~~bash
+.venv/bin/qwen-asr-streamkit --mic --backend mlx --mlx-bits 8 \
+  --chunk-ms 200 --window-chunks 20 --commit-ms 1000 \
+  --segment-ms 24000 --overlap-ms 8000 --draft-tokens 8 --json
+~~~
+
+模型在新音频和已确认文本后接上候选，利用因果注意力同时预测候选各位置和下一项。只接受从头连续匹配的 token。碰到分歧就裁掉未通过验证的 KV，用本轮预测继续生成。换窗清空候选，保留原来的确认周期。没有增加等待音频的时间，也不跳过任何预览。
+
+MLX 和 PyTorch 都支持此模式。热词、末端重打分以及 `--text-kv shift` 使用各自的解码流程，会跳过候选验证。看 JSON 中的 `stats.draft_tokens` 和 `stats.accepted_tokens` 可分别得知送检数与通过数。`generated_tokens` 包含通过数。批量矩阵计算和逐个预测的舍入误差可能使接近并列的候选交换顺序，建议在实际音频上核对终稿。
+
+### 动态回退与局部二次解码
+
+在上面 200 ms 预览、1000 ms 确认的命令里加 `--adaptive-rollback` 可以单独试动态回退。换成 `--beam-size 2`、`3` 或 `4` 会同时开启动态回退和局部搜索。两项均默认关闭。Python 对应 `StreamConfig(adaptive_rollback=True, ...)` 或 `StreamConfig(beam_size=2, ...)`。
+
+~~~bash
+.venv/bin/qwen-asr-streamkit examples/fleurs-cmn.wav --backend mlx --mlx-bits 8 \
+  --chunk-ms 200 --window-chunks 20 --commit-ms 1000 \
+  --segment-ms 24000 --overlap-ms 8000 --draft-tokens 8 \
+  --rollback-tokens 4 --beam-size 2 --json
+~~~
+
+每次确认时，先保留最后 4 个 token，再检查本次即将锁定的最后 4 个 token。遇到最近三轮中换过的 token，或前两个候选的对数概率差小于 2 的位置，就从最早符合条件的位置开始复核。动态回退单独使用时直接看本轮候选差距。启用 Beam 后，最多展开 3 个 token，再让每条候选路径给相同的后续最多 2 个 token 打分。比较等长路径的累计对数概率，保留原贪心结果作对照。只要该位置在最近三轮中改过，或者复核后的差距小于 1，就把确认点留在该位置之前。默认回退范围因此从 4 扩到最多 8 个 token。
+
+回退只推迟新文字进入 `stable_text`，已经发布的部分保持不变。UTF-8 边界和可选的 `agreement` 策略可能让确认点更靠前。换窗清空预览历史。遇到不足一块的尾包会做最后一次复核并提交全部文字，刚好整块结束时直接提交最后一次输出。达到生成上限时跳过复核。
+
+MLX 和 PyTorch 都按候选批量执行。使用 `--text-kv replay` 并保留至少一个可改 token。热词和 `--rescore` 使用单独的句尾评分流程，与这组实验参数互斥。`stats.extra_rollback` 表示本轮额外暂缓的 token 数，`beam_searched` 与 `beam_changed` 分别记录是否搜索、是否改写，`beam_ms` 只计搜索开销。`accepted_tokens` 在二次解码前统计。详见 [M4 上的长语音实测](benchmarks/BEAM.md)。
+
+### 跨轮候选融合
+
+`--fusion-rounds 3`、`4` 或 `5` 缓存最近 N 次音频更新的候选和原始对数概率，每次更新还包含当前轮的新预测。默认值 0 关闭融合。下面的例子每 200 ms 预览、每 1000 ms 检查确认点。只复核将要确认的文字，固定保留最后 4 个 token。
+
+~~~bash
+.venv/bin/qwen-asr-streamkit examples/fleurs-cmn.wav --backend mlx --mlx-bits 8 \
+  --chunk-ms 200 --window-chunks 20 --commit-ms 1000 \
+  --segment-ms 24000 --overlap-ms 8000 --draft-tokens 8 \
+  --rollback-tokens 4 --fusion-rounds 4 --top-k 5 --json
+~~~
+
+Python 中使用 `StreamConfig(fusion_rounds=4, top_k=5, ...)`。`stream.tail_probabilities()` 可以查看最近一轮各位置的原始候选概率。每轮只缓存该轮生成的位置，概率按全词表归一化，前 K 项之和可以小于 1。已确认的前缀发生推进后，下一轮仍按段内绝对位置和完整 token 前缀对齐。换窗时清空历史。实时流的 `stream.last_fusion_decision` 提供最近一次更新的候选 ID、位置、融合得分增益及后文分差，未产生提案时返回 `None`。
+
+确认点由 `commit_ms`、`rollback_tokens` 和可选的 `adaptive_rollback` 控制。动态回退若开启，会先用本轮原始结果确定额外保留的长度。融合不会要求多等一轮或改动已发布的 `stable_text`。只修改尚未发布、即将确认的一个位置，使用当前音频复核它和后文是否匹配。开启 `agreement` 时仍需满足两轮一致和 UTF-8 完整性检查。独立的 Beam 搜索、热词加分、末端评分及 `shift` 不与这条解码路径混用。
+
+`stats.fusion` 包含更新前的历史轮数 `rounds`、本轮写入的位置数 `rows`、可比较的位置数 `matched`、是否产生替换建议 `proposed`、是否实际替换 `changed` 及融合阶段耗时 `compute_ms`。读取前 K 个概率的耗时包含在整轮 `stats.compute_ms` 中。[M4 上的四组长语音实测](benchmarks/FUSION.md)
+
 ## 长语音、热词和末端重解码
 
 M4 上建议先试 24 秒上下文，保留 8 秒重叠，使用精确的音频前端缓存和文本重放。以下命令还启用了热词和末端评分。默认配置仍是 30 秒硬切段，无热词、无重打分。[长语音实验记录、字错率和延迟图](benchmarks/README.md) 给出了选择依据和数据限制。
@@ -132,6 +180,36 @@ export QWEN_ASR_STREAMKIT_MODEL="models/Qwen3-ASR-0.6B-hf"
 
 路径优先级为 `--model`、`QWEN_ASR_STREAMKIT_MODEL`、当前目录下的 `models/Qwen3-ASR-0.6B-hf`。`model.safetensors` 的 SHA-256 为 `d3f212dd20abecd315d830bc54ae3865e56ebfc3276484e57b771288ba27fd35`。
 
+### MLX INT8 预处理
+
+Apple Silicon 可以提前完成音频权重布局转换、解码器 INT8 量化和投影合并。导出目录包含配置、分词器和一个约 960 MiB 的权重文件。源目录保持不变。指定一个尚不存在的输出目录，转换只需执行一次。
+
+~~~bash
+.venv/bin/qwen-asr-streamkit pack-mlx \
+  --model "$QWEN_ASR_STREAMKIT_MODEL" \
+  --output models/Qwen3-ASR-0.6B-mlx-int8
+~~~
+
+在 `--model` 中指定新目录即可使用。程序自动识别 INT8，单次转写、服务和 Python 接口共用同一份权重。
+
+~~~bash
+.venv/bin/qwen-asr-streamkit examples/fleurs-cmn.wav \
+  --backend mlx --model models/Qwen3-ASR-0.6B-mlx-int8
+
+# 需要安装 api 扩展
+.venv/bin/qwen-asr-streamkit serve --backend mlx \
+  --model models/Qwen3-ASR-0.6B-mlx-int8 \
+  --preview-cache --batch-wait-ms 1 --max-batch-size 4
+~~~
+
+~~~python
+from qwen_asr_streamkit import load_backend
+
+model = load_backend("models/Qwen3-ASR-0.6B-mlx-int8", backend="mlx")
+~~~
+
+普通 MLX 和 [M4 算子融合](benchmarks/M4_FUSION.md)可共用这个目录。要使用 M4 融合，在命令末尾加 `--m4-fusion`，或在 Python 中指定 `m4_fusion=True`。PyTorch、MLX FP16 和 INT4 仍使用 HF 原始目录。更换上游权重后，另选新目录重新导出。外盘读取较慢时可直接把整个已导出目录复制到内置盘。详见[启动性能与验证](benchmarks/MLX_LOAD.md)。
+
 ## 新音频怎样插进解码上下文
 
 ~~~text
@@ -154,6 +232,8 @@ export QWEN_ASR_STREAMKIT_MODEL="models/Qwen3-ASR-0.6B-hf"
 
 ## 接入 Python 服务
 
+需要同时服务多个连接时，直接使用 [HTTP / WebSocket 服务](API.md)。以下示例展示进程内的同步接口。
+
 ~~~python
 from pathlib import Path
 from qwen_asr_streamkit import Stream, StreamConfig, load_backend
@@ -169,7 +249,7 @@ for event in stream.finish():
     print(event.segment, event.text, event.final)
 ~~~
 
-`feed` 接受任意长度的一维 16 kHz NumPy 数组，类型为 int16 或归一化浮点数。接口同步执行，需要并发采集时在输入与推理之间使用队列。每个会话按顺序调用。多个会话可交错运行，没有实现批处理调度。
+`feed` 接受任意长度的一维 16 kHz NumPy 数组，类型为 int16 或归一化浮点数。接口同步执行，需要并发采集时在输入与推理之间使用队列。每个会话按顺序调用。独立调用 `Stream.feed` 逐路执行，`serve` 通过 [DynamicBatcher](src/qwen_asr_streamkit/batching.py) 在每次语言模型前向计算前重新组批。
 
 `--json` 将每个事件作为一行 JSON 写入 stdout，加载时间、警告和实时率写入 stderr。按 `segment` **替换**当前展示的 `text`。`stable_text` 是这一段不再回退的前缀，只有 `final=true` 时才将整段追加到最终稿。`end_ms` 对应已经消耗的真实音频长度。流恰好在块边界结束时，`finish()` 的 `stats` 为空。开启末端评分时仍可修改尚未确认的尾巴，额外耗时单列在 `revision`。重复收尾不产生事件。
 
@@ -188,7 +268,7 @@ if event.stats is not None:
 | 选择 | 行为 |
 | --- | --- |
 | `--backend auto` | Apple Silicon 安装了 MLX-LM 时优先使用 MLX。显式指定设备会选择 PyTorch |
-| `--backend mlx` | 苹果 GPU，默认 FP16。`--mlx-bits 4` 或 `8` 仅在内存里量化语言模型。音频塔保留 FP16 |
+| `--backend mlx` | 苹果 GPU，文件和麦克风模式默认 FP16，`serve` 默认 INT8。`--mlx-bits 4` 或 `8` 仅在内存里量化语言模型。音频塔保留 FP16 |
 | `--backend torch` | 自动依次检查 CUDA、MPS、CPU。可通过 `--device` 指定。CPU 使用 FP32，GPU 使用 FP16 |
 
 - [stream.py](src/qwen_asr_streamkit/stream.py) 管理 PCM 缓冲、可修订文本和分段。

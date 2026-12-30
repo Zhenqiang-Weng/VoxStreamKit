@@ -1,0 +1,20 @@
+{
+  "backend": "mlx/metal/int8+m4-fused",
+  "mlx": "0.33.0",
+  "device": "Apple M4",
+  "weight_bytes": 1006198784,
+  "stages_s": {
+    "setup": 0.5607,
+    "read": 29.3828,
+    "read_wait": 27.4385,
+    "encoder": 0.0016,
+    "decoder": 0.0086,
+    "fusion": 0.0005
+  },
+  "load_s": 29.423,
+  "warm_s": 0.0497,
+  "ready_s": 29.4728,
+  "peak_mlx_mib": 1156.65,
+  "peak_footprint_mib": 1500.86,
+  "ready_footprint_mib": 1447.02
+}

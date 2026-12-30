@@ -7,6 +7,13 @@ from pathlib import Path
 from ..decoding import Backend
 
 
+def resolve_backend(backend: str, device: str) -> str:
+    if backend != "auto":
+        return backend
+    apple = platform.system() == "Darwin" and platform.machine() == "arm64"
+    return "mlx" if apple and device == "auto" and find_spec("mlx_lm") is not None else "torch"
+
+
 def load_backend(
     model_dir: str | Path,
     *,
@@ -16,31 +23,63 @@ def load_backend(
     context: str = "",
     mlx_bits: int | None = None,
     mlx_cache_mib: int | None = None,
+    m4_fusion: bool = False,
+    m4_int8_tiles: bool = False,
+    m4_compact: bool = False,
 ) -> Backend:
+    from .mlx_pack import FILE
+
     path = Path(model_dir).expanduser()
-    for name in ("config.json", "tokenizer.json", "model.safetensors"):
+    packed = (path / FILE).is_file()
+    if packed and (path / "model.safetensors").is_file():
+        raise ValueError("Use separate directories for the HF and packed MLX weights")
+    for name in ("config.json", "tokenizer.json", FILE if packed else "model.safetensors"):
         if not (path / name).is_file():
             raise FileNotFoundError(f"Missing {path / name}. Specify a local Qwen3-ASR-hf model.")
     apple = platform.system() == "Darwin" and platform.machine() == "arm64"
-    if backend == "auto":
-        use_mlx = apple and device == "auto" and find_spec("mlx_lm") is not None
-        backend = "mlx" if use_mlx else "torch"
+    backend = resolve_backend(backend, device)
+    if packed:
+        if backend != "mlx" or mlx_bits not in (None, 8):
+            raise ValueError(
+                "Packed MLX INT8 weights require MLX and 8 bits; use HF for other backends"
+            )
+        mlx_bits = 8
+    m4_int8_tiles = m4_int8_tiles or m4_compact
+    m4_fusion = m4_fusion or m4_int8_tiles
+    if m4_fusion and (backend != "mlx" or mlx_bits != 8):
+        flag = (
+            "--m4-compact" if m4_compact else "--m4-int8-tiles" if m4_int8_tiles else "--m4-fusion"
+        )
+        raise ValueError(f"{flag} requires --backend mlx --mlx-bits 8")
 
     if backend == "mlx":
         if device != "auto":
             raise ValueError("MLX uses the Apple GPU. --device selects a PyTorch device.")
         if not apple or find_spec("mlx_lm") is None:
             raise RuntimeError("MLX needs Apple Silicon and the qwen-asr-streamkit[mlx] extra")
+        import mlx.core as mx
+
         if mlx_cache_mib is not None:
             if mlx_cache_mib < 0:
                 raise ValueError("mlx_cache_mib must be non-negative")
-            import mlx.core as mx
-
             # Process-wide MLX allocator setting. Library callers must opt in.
             mx.set_cache_limit(mlx_cache_mib * 1024**2)
+        options = dict(m4_fusion=m4_fusion, m4_int8_tiles=m4_int8_tiles, m4_compact=m4_compact)
+        if packed:
+            from concurrent.futures import ThreadPoolExecutor
+
+            from .mlx_pack import read
+
+            # Overlap disk I/O with the first import of MLX-LM and Transformers.
+            # Keep all Metal work on the caller's model thread.
+            with ThreadPoolExecutor(max_workers=1) as reader:
+                future = reader.submit(read, path / FILE)
+                from .mlx_backend import MLXBackend
+
+                return MLXBackend(path, language, context, mlx_bits, **options, preload=future)
         from .mlx_backend import MLXBackend
 
-        return MLXBackend(path, language, context, mlx_bits)
+        return MLXBackend(path, language, context, mlx_bits, **options)
     if backend == "torch":
         if mlx_bits is not None:
             raise ValueError("--mlx-bits requires the MLX backend")

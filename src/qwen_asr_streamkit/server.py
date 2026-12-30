@@ -1,0 +1,430 @@
+"""Optional HTTP file and WebSocket streaming API for one resident ASR model."""
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import struct
+import wave
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from time import perf_counter
+from typing import Annotated
+
+import numpy as np
+import uvicorn
+from fastapi import (
+    FastAPI,
+    Form,
+    HTTPException,
+    Request,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+from .backends import load_backend, resolve_backend
+from .batching import BusyError, DynamicBatcher
+from .stream import SAMPLE_RATE, StreamConfig
+
+LOG = logging.getLogger(__name__)
+DEFAULT_CONFIG = StreamConfig(
+    chunk_ms=200,
+    window_chunks=20,
+    commit_ms=1000,
+    segment_ms=24000,
+    overlap_ms=8000,
+    draft_tokens=8,
+    rollback_tokens=4,
+)
+MAX_FRAME = SAMPLE_RATE * 2
+
+
+class Transcription(BaseModel):
+    text: str
+    duration_ms: float
+    elapsed_ms: float
+    segments: int
+    limit_hit: bool
+
+
+def _read_audio(file, limit):
+    try:
+        with wave.open(file, "rb") as f:
+            if (f.getframerate(), f.getsampwidth(), f.getnchannels()) != (SAMPLE_RATE, 2, 1):
+                raise HTTPException(422, "Expected mono 16 kHz PCM16 WAV")
+            n = f.getnframes()
+            if n * 2 > limit:
+                raise HTTPException(413, "Audio too large")
+            data = f.readframes(n + 1)
+            if not n or len(data) != n * 2:
+                raise HTTPException(422, "Empty or truncated WAV")
+            return np.frombuffer(data, dtype="<i2")
+    except (wave.Error, EOFError, ValueError, RuntimeError, OverflowError, struct.error) as exc:
+        raise HTTPException(422, "Invalid PCM WAV") from exc
+
+
+def _format(config):
+    return dict(
+        encoding="pcm_s16le",
+        sample_rate=SAMPLE_RATE,
+        channels=1,
+        chunk_ms=config.chunk_ms,
+        commit_ms=config.commit_ms or config.chunk_ms,
+        rollback_tokens=config.rollback_tokens,
+        draft_tokens=config.draft_tokens,
+        preview_cache=config.preview_cache,
+        fusion_rounds=config.fusion_rounds,
+        sentence_guard=config.sentence_guard,
+        zh_numbers=config.zh_numbers,
+    )
+
+
+class _InputError(ValueError):
+    pass
+
+
+async def _receive(ws, queue, chunk_bytes, timeout):
+    # Reassemble split samples and arbitrary packet boundaries before crossing
+    # the worker thread. A bounded queue propagates backpressure to the socket.
+    buffer = bytearray()
+    finishing = False
+    while True:
+        # Keep watching for a disconnect or cancel while queued audio drains.
+        async with asyncio.timeout(None if finishing else timeout):
+            msg = await ws.receive()
+        if msg["type"] == "websocket.disconnect":
+            raise WebSocketDisconnect(msg["code"])
+        if msg.get("bytes") is not None:
+            if finishing:
+                raise _InputError("Audio after finish")
+            data = msg["bytes"]
+            if not data or len(data) > MAX_FRAME:
+                raise _InputError("Send 1 to 32000 bytes of PCM per binary message")
+            buffer.extend(data)
+            while len(buffer) >= chunk_bytes:
+                await queue.put(bytes(buffer[:chunk_bytes]))
+                del buffer[:chunk_bytes]
+            continue
+        try:
+            control = json.loads(msg["text"])
+        except (ValueError, RecursionError) as exc:
+            raise _InputError("Expected JSON control message") from exc
+        if control == {"type": "cancel"}:
+            return "cancel"
+        if finishing or control != {"type": "finish"}:
+            raise _InputError("Expected finish or cancel")
+        if len(buffer) % 2:
+            raise _InputError("Incomplete PCM16 sample")
+        if buffer:
+            await queue.put(bytes(buffer))
+        await queue.put(None)
+        finishing = True
+
+
+async def _send(ws, queue, session, timeout):
+    async def send(message):
+        async with asyncio.timeout(timeout):
+            await ws.send_json(message)
+
+    segments = samples = 0
+    capped = False
+    while True:
+        data = await queue.get()
+        if data is None:
+            events = await session.finish()
+        else:
+            samples += len(data) // 2
+            events = await session.feed(np.frombuffer(data, dtype="<i2"))
+        for e in events:
+            segments += int(e.final)
+            capped |= bool(e.stats and e.stats.limit_hit)
+            await send(
+                dict(
+                    type="final" if e.final else "partial",
+                    segment=e.segment,
+                    end_ms=e.end_ms,
+                    text=e.text,
+                    stable_text=e.stable_text,
+                    final=e.final,
+                    compute_ms=e.stats.compute_ms if e.stats else None,
+                    limit_hit=bool(e.stats and e.stats.limit_hit),
+                )
+            )
+        if data is None:
+            await send(
+                dict(
+                    type="done",
+                    duration_ms=samples * 1000 / SAMPLE_RATE,
+                    segments=segments,
+                    limit_hit=capped,
+                )
+            )
+            return
+
+
+async def _exchange(ws, session, timeout):
+    queue = asyncio.Queue(maxsize=8)
+    chunk = session.config.chunk_ms * SAMPLE_RATE // 1000
+    reader = asyncio.create_task(_receive(ws, queue, 2 * chunk, timeout))
+    writer = asyncio.create_task(_send(ws, queue, session, timeout))
+    try:
+        done, _ = await asyncio.wait((reader, writer), return_when=asyncio.FIRST_COMPLETED)
+        if reader in done and reader.result() == "cancel":
+            return "cancelled"
+        await writer
+        return "finished"
+    finally:
+        reader.cancel()
+        writer.cancel()
+        await asyncio.gather(reader, writer, return_exceptions=True)
+
+
+def create_app(
+    *,
+    model_dir=None,
+    backend="auto",
+    device="auto",
+    language="zh",
+    mlx_bits=None,
+    m4_fusion=False,
+    m4_int8_tiles=False,
+    m4_compact=False,
+    config=DEFAULT_CONFIG,
+    max_batch_size=4,
+    max_sessions=8,
+    batch_wait_ms=3.0,
+    idle_timeout=30.0,
+    max_upload_mib=32,
+    warmup=True,
+    loader=None,
+):
+    """ASGI factory. Model loading and all device work happen in the batcher's worker."""
+    if idle_timeout <= 0 or max_upload_mib <= 0:
+        raise ValueError("Timeout and upload limit must be positive")
+    limit = max_upload_mib * 1024**2
+
+    def load():
+        runtime = resolve_backend(backend, device)
+        bits = 8 if runtime == "mlx" and mlx_bits is None else mlx_bits
+        path = model_dir or os.getenv("QWEN_ASR_STREAMKIT_MODEL") or "models/Qwen3-ASR-0.6B-hf"
+        return load_backend(
+            path,
+            backend=runtime,
+            device=device,
+            language=language,
+            mlx_bits=bits,
+            m4_fusion=m4_fusion,
+            m4_int8_tiles=m4_int8_tiles,
+            m4_compact=m4_compact,
+            mlx_cache_mib=128,
+        )
+
+    @asynccontextmanager
+    async def lifespan(app):
+        async with DynamicBatcher(
+            loader or load,
+            config,
+            max_batch_size=max_batch_size,
+            max_sessions=max_sessions,
+            wait_ms=batch_wait_ms,
+            warmup=warmup,
+        ) as engine:
+            app.state.engine = engine
+            yield
+
+    app = FastAPI(
+        title="Qwen ASR StreamKit",
+        lifespan=lifespan,
+        description=(
+            "Upload mono 16 kHz PCM16 WAV or use WebSocket /v1/audio/stream. "
+            "Send binary PCM16LE and then a JSON finish message."
+        ),
+    )
+
+    @app.middleware("http")
+    async def limit_upload(request, call_next):
+        if request.method == "POST":
+            size = request.headers.get("content-length", "")
+            if not size.isdecimal() or len(size) > 16:
+                return JSONResponse({"detail": "Content-Length required"}, status_code=411)
+            if int(size) > limit + 65536:
+                return JSONResponse({"detail": "Upload too large"}, status_code=413)
+        return await call_next(request)
+
+    @app.get("/health")
+    async def health():
+        engine = app.state.engine
+        if engine.task.done():
+            raise HTTPException(503, "Scheduler stopped")
+        return dict(
+            status="ok",
+            backend=engine.name,
+            mlx_prepacked=bool(getattr(engine.model, "prepacked", False)),
+            m4_tiled_batches=getattr(getattr(engine.model, "fusion", None), "tiled_batches", 0),
+            m4_vector_batches=getattr(getattr(engine.model, "fusion", None), "vector_batches", 0),
+            language=language,
+            **_format(config),
+            **engine.metrics(),
+        )
+
+    @app.post("/v1/audio/transcriptions")
+    async def transcribe(
+        request: Request,
+        file: UploadFile,
+        fusion_rounds: Annotated[int | None, Form(description="0, 3, 4 or 5")] = None,
+    ) -> Transcription:
+        if file.size is not None and file.size > limit:
+            raise HTTPException(413, "Audio too large")
+        try:
+            session = app.state.engine.open(fusion_rounds)
+        except BusyError as exc:
+            raise HTTPException(503, str(exc), headers={"Retry-After": "1"}) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        try:
+            pcm = await asyncio.to_thread(_read_audio, file.file, limit)
+            start = perf_counter()
+            chunk = config.chunk_ms * SAMPLE_RATE // 1000
+            texts = []
+            capped = False
+            for offset in range(0, len(pcm), chunk):
+                if await request.is_disconnected():
+                    raise HTTPException(499, "Disconnected")
+                for e in await session.feed(pcm[offset : offset + chunk]):
+                    capped |= bool(e.stats and e.stats.limit_hit)
+                    if e.final:
+                        texts.append(e.text)
+            for e in await session.finish():
+                capped |= bool(e.stats and e.stats.limit_hit)
+                if e.final:
+                    texts.append(e.text)
+            return Transcription(
+                text="".join(texts),
+                duration_ms=len(pcm) * 1000 / SAMPLE_RATE,
+                elapsed_ms=round((perf_counter() - start) * 1000, 2),
+                segments=len(texts),
+                limit_hit=capped,
+            )
+        finally:
+            session.close()
+
+    @app.websocket("/v1/audio/stream")
+    async def stream(ws: WebSocket, fusion_rounds: int | None = None):
+        await ws.accept()
+        session = None
+        code = 1000
+        message = None
+        try:
+            try:
+                session = app.state.engine.open(fusion_rounds)
+            except ValueError as exc:
+                raise _InputError(str(exc)) from exc
+            await ws.send_json(dict(type="ready", language=language, **_format(session.config)))
+            if await _exchange(ws, session, idle_timeout) == "cancelled":
+                message = {"type": "cancelled"}
+        except WebSocketDisconnect:
+            return
+        except BusyError as exc:
+            code, message = 1013, dict(type="error", detail=str(exc))
+        except (_InputError, TimeoutError) as exc:
+            code, message = 1008, dict(type="error", detail=str(exc) or "Idle timeout")
+        except Exception:
+            LOG.exception("WebSocket recognition failed")
+            code, message = 1011, dict(type="error", detail="Recognition failed")
+        finally:
+            if session is not None:
+                session.close()
+        try:
+            async with asyncio.timeout(idle_timeout):
+                if message:
+                    await ws.send_json(message)
+                await ws.close(code)
+        except (WebSocketDisconnect, TimeoutError):
+            pass
+
+    return app
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(
+        prog="qwen-asr-streamkit serve",
+        description=__doc__,
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    p.add_argument("--host", default="127.0.0.1", help="Listen address")
+    p.add_argument("--port", type=int, default=8000, help="HTTP and WebSocket port")
+    p.add_argument(
+        "--model",
+        dest="model_dir",
+        default=argparse.SUPPRESS,
+        help="Local model directory, overrides QWEN_ASR_STREAMKIT_MODEL",
+    )
+    p.add_argument("--backend", choices=("auto", "mlx", "torch"), default="auto")
+    p.add_argument("--device", choices=("auto", "cpu", "cuda", "mps"), default="auto")
+    p.add_argument("--language", default="zh", help="Recognition language for all requests")
+    p.add_argument(
+        "--mlx-bits",
+        type=int,
+        choices=(4, 8),
+        default=argparse.SUPPRESS,
+        help="MLX decoder bits (default: 8 on MLX)",
+    )
+    p.add_argument(
+        "--m4-fusion", action="store_true", help="Fuse Qwen3-ASR-0.6B MLX INT8 operations on M4"
+    )
+    p.add_argument(
+        "--m4-int8-tiles",
+        action="store_true",
+        help="Use interleaved INT8 Metal decoder projections on M4 (implies --m4-fusion)",
+    )
+    p.add_argument(
+        "--m4-compact",
+        action="store_true",
+        help="Share M4 INT8 tiles across prefill and token decoding",
+    )
+    p.add_argument(
+        "--sentence-guard",
+        action="store_true",
+        help="Delay up to two tokens after sentence boundaries",
+    )
+    p.add_argument(
+        "--zh-numbers", action="store_true", help="Render Chinese dates and quantities with digits"
+    )
+    p.add_argument("--max-batch-size", type=int, default=4, help="Streams per LM forward pass")
+    p.add_argument("--max-sessions", type=int, default=8, help="Live sessions, including idle ones")
+    p.add_argument("--batch-wait-ms", type=float, default=3.0, help="New-chunk coalescing delay")
+    p.add_argument(
+        "--idle-timeout", type=float, default=30, help="WebSocket I/O timeout in seconds"
+    )
+    p.add_argument("--max-upload-mib", type=int, default=32, help="Maximum WAV size in MiB")
+    p.add_argument(
+        "--fusion-rounds", type=int, choices=(0, 3, 4, 5), default=0, help="Candidate history"
+    )
+    p.add_argument(
+        "--preview-cache",
+        action="store_true",
+        help="MLX only, reuse KV on previews and replay full context on confirmation",
+    )
+    args = vars(p.parse_args(argv))
+    host, port = args.pop("host"), args.pop("port")
+    cfg = replace(
+        DEFAULT_CONFIG,
+        fusion_rounds=args.pop("fusion_rounds"),
+        preview_cache=args.pop("preview_cache"),
+        sentence_guard=args.pop("sentence_guard"),
+        zh_numbers=args.pop("zh_numbers"),
+    )
+    app = create_app(config=cfg, **args)
+    uvicorn.run(
+        app,
+        host=host,
+        port=port,
+        workers=1,
+        ws_max_size=MAX_FRAME,
+        ws_max_queue=16,
+        ws_per_message_deflate=False,
+    )

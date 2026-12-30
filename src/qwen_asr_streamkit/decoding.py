@@ -7,7 +7,9 @@ from typing import Any, Protocol
 
 import numpy as np
 
+from .beam import LocalReview, Review
 from .encoder import EncoderCache
+from .fusion import FusionStats, PosteriorFusion
 from .rescore import LogProbs, TailScorer
 
 Ids = tuple[int, ...]
@@ -45,6 +47,80 @@ class Backend(Protocol):
 
 
 @dataclass(frozen=True)
+class AudioRequest:
+    """One encoder window. Its cache may be shared only across updates of this stream."""
+
+    pcm: np.ndarray
+    cache: EncoderCache | None
+
+    def run(self, model):
+        if self.cache is None:
+            return model.encode_audio(self.pcm)
+        return model.encode_incremental(self.pcm, self.cache)
+
+
+@dataclass(frozen=True)
+class LMRequest:
+    """Exactly one forward pass. KV belongs to the requesting stream."""
+
+    cache: Any
+    head: Ids
+    audio: Any
+    text: Ids
+    draft: Ids = ()
+    top_k: int = 0
+    preview: "TextKV | None" = None
+
+    def run(self, model):
+        if self.preview is not None:
+            return model.forward_batch([self])[0]
+        args = self.cache, self.head, self.audio, self.text
+        kwargs = {"top_k": self.top_k} if self.top_k else {}
+        if self.draft:
+            return model.verify_draft(*args, self.draft, **kwargs)
+        return model.forward(*args, **kwargs)
+
+    @property
+    def predictions(self):
+        return len(self.draft) + 1
+
+
+def run_steps(model, steps):
+    """Synchronous driver for the public Python API and command line."""
+    try:
+        op = next(steps)
+        while True:
+            try:
+                value = op.run(model)
+            except Exception as exc:
+                op = steps.throw(exc)
+            else:
+                op = steps.send(value)
+    except StopIteration as done:
+        return done.value
+
+
+def batch_predictions(requests, scores, argmax, top_rows):
+    """Split projected rows back into individual next-token or verification results."""
+    k = max(r.top_k for r in requests)
+    if k:
+        ranked = top_rows(scores, k)
+    if any(not r.top_k for r in requests):
+        choices = argmax(scores)
+    out = []
+    start = 0
+    for request in requests:
+        stop = start + request.predictions
+        if request.top_k:
+            rows = tuple(row[: request.top_k] for row in ranked[start:stop])
+        else:
+            rows = tuple(choices[start:stop])
+        out.append(rows if request.draft else rows[0])
+        start = stop
+    return out
+
+
+@dataclass(frozen=True)
 class TextKV:
     start: int
     ids: Ids
@@ -56,6 +132,18 @@ class TextKV:
 
 
 class IncrementalBackend(Backend, Protocol):
+    def verify_draft(
+        self, cache: Any, head: Ids, audio: Any, text: Ids, draft: Ids, *, top_k: int = 0
+    ) -> Ids | tuple[LogProbs, ...]:
+        """Predict each proposed token plus one continuation under the current audio."""
+        ...
+
+    def branch_next(
+        self, cache: Any, offset: int, paths: list[Ids], width: int
+    ) -> tuple[LogProbs, ...]: ...
+    def branch_score(
+        self, cache: Any, offset: int, paths: list[Ids], anchor: Ids
+    ) -> list[float]: ...
     def encode_text(self, text: str) -> Ids: ...
     def encode_incremental(self, pcm: np.ndarray, state: EncoderCache) -> Any: ...
     def sync_audio(self, audio: Any) -> None: ...
@@ -82,6 +170,13 @@ class Step:
     replayed_audio: int
     evicted_audio: int
     prior_hits: int
+    draft_tokens: int = 0
+    accepted_tokens: int = 0
+    extra_rollback: int = 0
+    beam_searched: bool = False
+    beam_changed: bool = False
+    beam_ms: float = 0.0
+    fusion: FusionStats | None = None
 
 
 class Decoder:
@@ -95,6 +190,8 @@ class Decoder:
         profile: bool = False,
         keep_windows: int = 0,
         scorer: TailScorer | None = None,
+        fusion: PosteriorFusion | None = None,
+        preview_cache: bool = False,
     ):
         self.backend = backend
         self.cache = backend.new_cache()
@@ -104,8 +201,12 @@ class Decoder:
         self.text_kv = text_kv
         self.text_refresh = text_refresh
         self.past: TextKV | None = None
+        self.preview_cache = preview_cache
+        self.preview_prefix: TextKV | None = None
+        self.approximate = False
         self.profile = profile
         self.scorer = scorer
+        self.fusion = fusion
         self.preview = None
         self.history: deque[list[Any]] = deque(maxlen=keep_windows)
         self.parts: list[Any] = []
@@ -130,33 +231,67 @@ class Decoder:
         if self.scorer:
             self.scorer.reset()
             self.preview = None
+        if self.fusion:
+            self.fusion.reset()
         self.evicted = self.cached_audio - keep
         self.cached_audio = 0
         self.has_head = False
         self.past = None
+        self.preview_prefix = None
+        self.approximate = False
         self.cache = self.backend.new_cache()
 
-    def step(self, pcm: np.ndarray, prefix: Ids, limit: int, *, seal: bool) -> Step:
+    def step(
+        self,
+        pcm: np.ndarray,
+        prefix: Ids,
+        limit: int,
+        *,
+        seal: bool,
+        draft: Ids = (),
+        review: LocalReview | None = None,
+        commit_rollback: int | None = None,
+    ) -> Step:
+        return run_steps(
+            self.backend,
+            self.steps(
+                pcm,
+                prefix,
+                limit,
+                seal=seal,
+                draft=draft,
+                review=review,
+                commit_rollback=commit_rollback,
+            ),
+        )
+
+    def steps(self, pcm, prefix, limit, *, seal, draft=(), review=None, commit_rollback=None):
         """Append a new audio block, or replace the as-yet unsealed final block."""
         backend, prompt = self.backend, self.backend.prompt
         state = self.encoder
         start = perf_counter()
         block = state.begin(pcm, seal)
+        if self.preview_cache:
+            state.preview(commit_rollback is not None)
+            if not state.kv_hits and self.has_head:
+                backend.crop(self.cache, len(prompt.before_audio) + self.cached_audio)
         # Single-shot windows have nothing to reuse. Keep the native reference path.
         incremental = state.mode == "block" or (
             state.mode == "exact" and (not seal or state.blocks is not None)
         )
-        if incremental and hasattr(backend, "encode_incremental"):
-            audio = backend.encode_incremental(block, state)
+        cache = state if incremental and hasattr(backend, "encode_incremental") else None
+        request = AudioRequest(block, cache)
+        if state.mode != "block" and hasattr(backend, "encode_batch"):
+            audio = yield request
         else:
-            audio = backend.encode_audio(block)
+            audio = request.run(backend)
         if self.profile:
             if hasattr(backend, "sync_audio"):
                 backend.sync_audio(audio)
             encoded_at = perf_counter()
 
         n_audio = audio.shape[0]
-        old = self.cached_audio
+        old = self.cached_audio + (state.kv_hits if self.preview_cache else 0)
         replayed = 0
         evicted = self.evicted
         if evicted:
@@ -172,6 +307,17 @@ class Decoder:
 
         reuse = self.past.reusable(prefix, self.text_refresh) if self.past else 0
         kwargs = {"top_k": self.scorer.top_k} if self.scorer else {}
+        rows: list[LogProbs] = []
+        collect = self.fusion is not None or review is not None
+        if self.fusion:
+            kwargs = {"top_k": self.fusion.top_k}
+        elif review:
+            kwargs = {"top_k": max(2, review.width)}
+        # Leave room for the mismatch or one more token after a fully accepted draft.
+        draft = draft[: limit - 1] if not self.scorer and self.text_kv == "replay" else ()
+        if draft and not hasattr(backend, "verify_draft"):
+            draft = ()
+        accepted = 0
         if reuse:
             # Experimental: changed audio affects higher layers even after RoPE correction.
             token = backend.shifted_prefill(
@@ -179,29 +325,83 @@ class Decoder:
             )
         else:
             head = () if self.has_head else prompt.before_audio
-            token = backend.forward(
-                self.cache, head, combined, prompt.after_audio + prefix, **kwargs
-            )
+            # A preview may read an older text prefix, but never becomes the source
+            # of a new snapshot. Confirmations and final results replay every token.
+            preview = self.preview_prefix if commit_rollback is None and not seal else None
+            if preview and prefix[: len(preview.ids)] != preview.ids:
+                preview = None
+            self.approximate = preview is not None or (self.preview_cache and bool(state.kv_hits))
+            skipped = len(preview.ids) if preview else 0
+            text = prompt.after_audio + prefix[skipped:]
+            request = LMRequest(self.cache, head, combined, text, draft, preview=preview, **kwargs)
+            if draft:
+                predictions = yield request
+                if len(predictions) != len(draft) + 1:
+                    raise RuntimeError("Invalid draft verification length")
+                for proposal, predicted in zip(draft, predictions[:-1], strict=True):
+                    if collect:
+                        predicted = predicted[0][0]
+                    if predicted in prompt.eos or proposal != predicted:
+                        break
+                    accepted += 1
+                if collect:
+                    rows.extend(predictions[:accepted])
+                if accepted < len(draft):
+                    # Later rows attended to an incorrect proposal. Discard their KV
+                    # before continuing with the first new token or stopping at EOS.
+                    backend.crop(self.cache, text_start + len(prefix) + accepted)
+                token = predictions[accepted]
+            else:
+                token = yield request
+            reuse = skipped
         if self.profile:
             prefilled_at = perf_counter()
         if self.scorer:
             self.preview = None if state.commit else audio
             generated = self.scorer.generate(prefix, token, limit, self._advance)
         else:
-            generated = []
-            while token not in prompt.eos:
+            generated = list(draft[:accepted])
+            while True:
+                if collect:
+                    rows.append(token)
+                    token = token[0][0]
+                if token in prompt.eos:
+                    break
                 generated.append(token)
                 if len(generated) == limit:
                     break
-                token = backend.forward(self.cache, (), None, (token,))
+                token = yield LMRequest(self.cache, (), None, (token,), **kwargs)
 
         # A capped final prediction has no corresponding KV entry yet.
         limited = len(generated) == limit
+        result = Review(tuple(generated))
+        if review and not limited:
+            result = review.apply(
+                backend, self.cache, text_start + len(prefix), result.tokens, rows
+            )
+        tokens = result.tokens
+        fusion_stats = None
+        if self.fusion:
+            # The caller sets the cadence. Any optional delay is computed on raw
+            # scores above, before the rescoring decision can influence it.
+            ready = 0
+            if commit_rollback is not None and not limited:
+                ready = max(0, len(tokens) - commit_rollback - result.extra_rollback)
+            tokens, fusion_stats = self.fusion.update(
+                backend, self.cache, text_start + len(prefix), prefix, tokens, rows, ready
+            )
         self.past = None
         if self.text_kv == "shift" and not limited:
             ids = prefix + tuple(generated)
             if len(ids) > self.text_refresh:
                 self.past = backend.snapshot(self.cache, text_start, ids)
+        if self.preview_cache and commit_rollback is not None:
+            self.preview_prefix = None
+            if not limited and commit_rollback:
+                ids = prefix + tokens
+                keep = len(ids) - commit_rollback - self.text_refresh
+                if keep > 0:
+                    self.preview_prefix = backend.snapshot(self.cache, text_start, ids[:keep])
 
         self.has_head = True
         self.cached_audio += replayed
@@ -212,11 +412,16 @@ class Decoder:
                 if seal:
                     self.history.append(self.parts)
                     self.parts = []
-        backend.crop(self.cache, len(prompt.before_audio) + self.cached_audio)
+        # Confirmed but unsealed audio is available only to this second's previews.
+        # It is removed before the next bidirectional pass through the full window.
+        retained = 0
+        if self.preview_cache:
+            retained = n_audio if state.capture else state.kv_hits
+        backend.crop(self.cache, len(prompt.before_audio) + self.cached_audio + retained)
         if seal:
             self.encoder = EncoderCache(state.mode)
         return Step(
-            tuple(generated),
+            tokens,
             old,
             n_audio,
             limited,
@@ -229,6 +434,13 @@ class Decoder:
             replayed,
             evicted,
             self.scorer.hits if self.scorer else 0,
+            len(draft),
+            accepted,
+            result.extra_rollback,
+            result.searched,
+            result.changed,
+            result.search_ms,
+            fusion_stats,
         )
 
     def _advance(self, token):

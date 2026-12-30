@@ -1,0 +1,228 @@
+{
+  "settings": {
+    "chunk_ms": 200,
+    "commit_ms": 1000,
+    "max_batch_size": 4,
+    "batch_wait_ms": 1,
+    "preview_cache": true,
+    "draft_tokens": 8,
+    "rollback_tokens": 4,
+    "fusion_rounds": 0,
+    "language": "zh",
+    "active_sessions": 0,
+    "mlx_prepacked": true,
+    "zh_numbers": false
+  },
+  "inputs": [
+    [
+      "clip03",
+      "clip04",
+      "clip05",
+      "clip06",
+      "clip10",
+      "clip11",
+      "clip12",
+      "clip13",
+      "clip14"
+    ],
+    [
+      "clip15",
+      "fleurs2-clip03",
+      "fleurs2-clip04",
+      "fleurs2-clip05",
+      "fleurs2-clip06",
+      "fleurs2-clip07",
+      "fleurs2-clip08",
+      "fleurs2-clip09",
+      "fleurs2-clip10"
+    ],
+    [
+      "fleurs2-clip11",
+      "fleurs2-clip12",
+      "fleurs2-clip13",
+      "fleurs2-clip14",
+      "fleurs2-clip15",
+      "fleurs3-clip00",
+      "fleurs3-clip04",
+      "fleurs3-clip05",
+      "fleurs3-clip06"
+    ],
+    [
+      "fleurs3-clip07",
+      "fleurs3-clip08",
+      "fleurs3-clip09",
+      "fleurs3-clip10",
+      "fleurs3-clip11",
+      "fleurs3-clip12",
+      "fleurs3-clip13",
+      "fleurs3-clip14",
+      "fleurs3-clip15"
+    ]
+  ],
+  "sentence_guard": [
+    false,
+    true
+  ],
+  "audio_s": [
+    87.96,
+    99.2,
+    101.5,
+    99.22
+  ],
+  "pairs": [
+    {
+      "stagger_ms": 1000,
+      "changed_preview": 343,
+      "changed_confirm": 89,
+      "final_edits": 2
+    }
+  ],
+  "groups": {
+    "1000": {
+      "mlx/metal/int8+m4-fused+tiles": {
+        "updates": 1938,
+        "p50_ms": 100.81,
+        "p95_ms": 184.17,
+        "p99_ms": 217.35,
+        "max_ms": 325.54,
+        "late": 44,
+        "late_pct": 2.27,
+        "preview": {
+          "updates": 1552,
+          "p50_ms": 89.11,
+          "p95_ms": 131.76,
+          "p99_ms": 168.76,
+          "max_ms": 269.22,
+          "late": 2,
+          "late_pct": 0.129
+        },
+        "confirm": {
+          "updates": 386,
+          "p50_ms": 166.96,
+          "p95_ms": 214.44,
+          "p99_ms": 242.1,
+          "max_ms": 325.54,
+          "late": 42,
+          "late_pct": 10.881
+        },
+        "rollover": {
+          "updates": 4,
+          "p50_ms": 174.1,
+          "p95_ms": 196.87,
+          "p99_ms": 198.75,
+          "max_ms": 199.22,
+          "late": 0,
+          "late_pct": 0.0
+        },
+        "chars": 1247,
+        "errors": 105,
+        "display_errors": 88,
+        "display_cer_pct": 7.057,
+        "vector_batches": 0,
+        "tiled_batches": 549,
+        "forward_batches": 1821,
+        "cer_pct": 8.42,
+        "peak_mib": 2443.08,
+        "four_active": {
+          "updates": 1696,
+          "p50_ms": 103.7,
+          "p95_ms": 188.51,
+          "p99_ms": 219.39,
+          "max_ms": 325.54,
+          "late": 44,
+          "late_pct": 2.594,
+          "preview": {
+            "updates": 1360,
+            "p50_ms": 92.27,
+            "p95_ms": 133.87,
+            "p99_ms": 169.19,
+            "max_ms": 269.22,
+            "late": 2,
+            "late_pct": 0.147
+          },
+          "confirm": {
+            "updates": 336,
+            "p50_ms": 170.27,
+            "p95_ms": 219.05,
+            "p99_ms": 269.21,
+            "max_ms": 325.54,
+            "late": 42,
+            "late_pct": 12.5
+          }
+        }
+      },
+      "mlx/metal/int8+m4-fused+tiles+compact": {
+        "updates": 1938,
+        "p50_ms": 98.63,
+        "p95_ms": 185.92,
+        "p99_ms": 229.82,
+        "max_ms": 444.09,
+        "late": 51,
+        "late_pct": 2.632,
+        "preview": {
+          "updates": 1552,
+          "p50_ms": 89.72,
+          "p95_ms": 135.38,
+          "p99_ms": 175.61,
+          "max_ms": 444.09,
+          "late": 8,
+          "late_pct": 0.515
+        },
+        "confirm": {
+          "updates": 386,
+          "p50_ms": 165.45,
+          "p95_ms": 218.48,
+          "p99_ms": 295.3,
+          "max_ms": 372.52,
+          "late": 43,
+          "late_pct": 11.14
+        },
+        "rollover": {
+          "updates": 4,
+          "p50_ms": 160.64,
+          "p95_ms": 182.18,
+          "p99_ms": 184.75,
+          "max_ms": 185.39,
+          "late": 0,
+          "late_pct": 0.0
+        },
+        "chars": 1247,
+        "errors": 103,
+        "display_errors": 84,
+        "display_cer_pct": 6.736,
+        "vector_batches": 1289,
+        "tiled_batches": 543,
+        "forward_batches": 1832,
+        "cer_pct": 8.26,
+        "peak_mib": 1937.61,
+        "four_active": {
+          "updates": 1696,
+          "p50_ms": 101.02,
+          "p95_ms": 189.42,
+          "p99_ms": 236.18,
+          "max_ms": 444.09,
+          "late": 50,
+          "late_pct": 2.948,
+          "preview": {
+            "updates": 1360,
+            "p50_ms": 92.67,
+            "p95_ms": 136.73,
+            "p99_ms": 177.77,
+            "max_ms": 444.09,
+            "late": 7,
+            "late_pct": 0.515
+          },
+          "confirm": {
+            "updates": 336,
+            "p50_ms": 169.57,
+            "p95_ms": 225.39,
+            "p99_ms": 295.44,
+            "max_ms": 372.52,
+            "late": 43,
+            "late_pct": 12.798
+          }
+        }
+      }
+    }
+  }
+}

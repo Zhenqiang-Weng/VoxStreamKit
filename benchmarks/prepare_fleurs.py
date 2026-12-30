@@ -1,4 +1,4 @@
-"""Build a fixed Mandarin stream from the first or next 16 FLEURS test clips."""
+"""Build one of three fixed Mandarin streams from FLEURS test clips."""
 
 import argparse
 import io
@@ -51,28 +51,41 @@ def pcm16(blob):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--tsv", type=Path, default=ROOT / "test.tsv")
-    p.add_argument("--archive", type=Path, default=ROOT / "test-prefix.tar.gz")
-    p.add_argument("--second", action="store_true", help="Use test clips 17 to 32 for validation")
+    p.add_argument("--archive", type=Path)
+    group = p.add_mutually_exclusive_group()
+    group.add_argument(
+        "--second", action="store_true", help="Use test clips 17 to 32 for validation"
+    )
+    group.add_argument("--third", action="store_true", help="Next 16 previously unseen sentences")
     args = p.parse_args()
-    stem = "fleurs2" if args.second else "fleurs"
-    skip = 16 if args.second else 0
+    stem = "fleurs3" if args.third else "fleurs2" if args.second else "fleurs"
+    skip = 32 if args.third else 16 if args.second else 0
+    archive_path = args.archive or ROOT / (
+        "fleurs-test-32m.tar.gz" if args.third else "test-prefix.tar.gz"
+    )
     ROOT.mkdir(exist_ok=True)
     fetch("test.tsv", args.tsv, 1024 * 1024)
-    fetch("audio/test.tar.gz", args.archive, 16 * 1024 * 1024)
+    fetch("audio/test.tar.gz", archive_path, (32 if args.third else 16) * 1024 * 1024)
     labels = {}
     for row in args.tsv.read_text(encoding="utf-8").splitlines():
         fields = row.split("\t")
         labels[fields[1]] = fields
     refs, clips, manifest = [], [], []
-    with tarfile.open(fileobj=io.BytesIO(args.archive.read_bytes()), mode="r|gz") as archive:
+    seen = set()
+    with tarfile.open(fileobj=io.BytesIO(archive_path.read_bytes()), mode="r|gz") as archive:
         for item in archive:
             if not item.isfile():
                 continue
-            if skip:
-                skip -= 1
-                continue
             name = Path(item.name).name
             fields = labels[name]
+            key = "".join(c for c in fields[3].casefold() if c.isalnum())
+            if skip:
+                seen.add(key)
+                skip -= 1
+                continue
+            if args.third and key in seen:
+                continue
+            seen.add(key)
             clip = pcm16(archive.extractfile(item).read())
             if clip.size != int(fields[5]):
                 raise ValueError(f"Incorrect frame count for {name}")

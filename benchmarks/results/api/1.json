@@ -1,0 +1,31 @@
+{
+  "backend": "mlx/metal/int8",
+  "stagger_ms": 1333,
+  "chunk_ms": 200,
+  "commit_ms": 1000,
+  "max_batch_size": 4,
+  "batch_wait_ms": 3.0,
+  "fusion_rounds": 0,
+  "steps": 135,
+  "late": 0,
+  "p50_ms": 55.32,
+  "p95_ms": 87.9,
+  "streams": [
+    {
+      "stream": 0,
+      "seconds": 27.15,
+      "segments": 2,
+      "steps": 135,
+      "late": 0,
+      "p50_ms": 55.32,
+      "p95_ms": 87.9,
+      "max_ms": 120.38,
+      "finish_lag_ms": 57.04
+    }
+  ],
+  "forward_batches": {
+    "1": 264
+  },
+  "mixed_batches": 0,
+  "live_after": 0
+}
