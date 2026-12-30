@@ -6,11 +6,12 @@ from collections import Counter, OrderedDict
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from time import monotonic
+from time import perf_counter
 
 import numpy as np
 
 from .decoding import AudioRequest, Backend, LMRequest
+from .latency import RoundTiming
 from .stream import SAMPLE_RATE, Event, Stream, StreamConfig
 
 
@@ -27,9 +28,11 @@ class _Job:
     request: AudioRequest | LMRequest | None = None
     result: list[Event] | None = None
     error: Exception | None = None
-    arrived: float = field(default_factory=monotonic)
+    arrived: float = field(default_factory=perf_counter)
+    timing: RoundTiming | None = None
     rollover: bool = False
     prepare: bool = False
+    prepare_by: float = float("inf")
 
     def advance(self, value=None):
         self.request = None
@@ -50,13 +53,24 @@ class Session:
         self.pending = None
         self.closed = False
         self.dispatched = False
+        self.timing = None
+        self.next_due = 0.0
+        self.background_time = 0.0
 
-    async def _submit(self, pcm):
+    async def _submit(self, pcm, received_at=None):
         if self.closed or self.pending is not None:
             raise RuntimeError("Session is closed or already decoding")
         future = asyncio.get_running_loop().create_future()
         self.pending = future
-        self.engine.enqueue(_Job(self, pcm, future))
+        job = _Job(self, pcm, future)
+        if received_at is not None:
+            if self.engine.trace_latency:
+                job.timing = RoundTiming(received_at, job.arrived)
+            if self.engine.latency_guard:
+                job.arrived = received_at
+                self.next_due = received_at + self.config.chunk_ms / 1000
+        self.timing = job.timing
+        self.engine.enqueue(job)
         try:
             return await future
         except BaseException:
@@ -65,10 +79,10 @@ class Session:
         finally:
             self.pending = None
 
-    async def feed(self, samples: np.ndarray) -> list[Event]:
+    async def feed(self, samples: np.ndarray, *, received_at=None) -> list[Event]:
         if len(samples) > self.config.chunk_ms * SAMPLE_RATE // 1000:
             raise ValueError("Submit at most one audio chunk at a time")
-        return await self._submit(samples)
+        return await self._submit(samples, received_at)
 
     async def finish(self) -> list[Event]:
         try:
@@ -97,6 +111,8 @@ class DynamicBatcher:
         max_sessions=8,
         wait_ms=3.0,
         warmup=True,
+        trace_latency=False,
+        latency_guard=None,
     ):
         if min(max_batch_size, max_sessions) < 1 or not 0 <= wait_ms <= 100:
             raise ValueError("Use positive batch/session limits and a wait of 0 to 100 ms")
@@ -106,8 +122,18 @@ class DynamicBatcher:
         self.max_sessions = max_sessions
         self.wait_ms = wait_ms
         self.warmup = warmup
+        self.trace_latency = trace_latency
+        if latency_guard not in (None, "strict", "adaptive"):
+            raise ValueError("Choose strict or adaptive latency protection")
+        self.latency_guard = latency_guard
+        self.urgent_after = 0.65 * config.chunk_ms / 1000
+        self.last_preparation = None
+        self.prepare_budget = 0.030
+        self.deferred_preparations = 0
+        self.deadline_preparations = 0
+        self.foreground_tokens = 0
         self.queue: OrderedDict[Session, _Job] = OrderedDict()
-        self.preparations: OrderedDict[Session, None] = OrderedDict()
+        self.preparations: OrderedDict[Session, float] = OrderedDict()
         self.prepared_tokens = 0
         self.preparation_failures = 0
         self.available = asyncio.Event()
@@ -195,11 +221,19 @@ class DynamicBatcher:
             priority_steps=self.priority_steps,
             prepared_audio_tokens=self.prepared_tokens,
             preparation_failures=self.preparation_failures,
+            latency_guard=bool(self.latency_guard),
+            guard_policy=self.latency_guard,
+            deadline_preparations=self.deadline_preparations,
+            trace_latency=self.trace_latency,
+            deferred_preparations=self.deferred_preparations,
+            foreground_audio_tokens=self.foreground_tokens,
         )
 
     def _step(self, jobs):
         # Only this worker touches the Stream objects. Advance each generator
         # to the next LM boundary, allowing its neighbours to finish on any step.
+        start = perf_counter()
+        batch_rebuild = 0.0
         for job in jobs:
             if job.session.closed:
                 continue
@@ -209,6 +243,18 @@ class DynamicBatcher:
                         self.streams[job.session] = Stream(self.model, job.session.config)
                     stream = self.streams[job.session]
                     job.rollover = job.pcm is not None and stream.rollover_due
+                    if job.rollover:
+                        if job.timing:
+                            job.timing.background = job.session.background_time
+                        job.session.background_time = 0.0
+                        if self.latency_guard:
+                            # Finish a missed idle slot independently of the new LM prefill.
+                            n, duration = self._prepare(job.session)
+                            batch_rebuild += duration
+                            self.foreground_tokens += n
+                            if job.timing:
+                                job.timing.rebuilt_tokens = n
+                                job.timing.rebuild = duration
                     job.steps = (
                         stream.finish_steps() if job.pcm is None else stream.feed_steps(job.pcm)
                     )
@@ -229,7 +275,15 @@ class DynamicBatcher:
                 event = job.result[-1]
                 cfg = job.session.config
                 if not event.final and event.end_ms % (cfg.chunk_ms * cfg.window_chunks) == 0:
-                    job.prepare = bool(self.streams[job.session].sealed_overlap)
+                    stream = self.streams[job.session]
+                    job.prepare = bool(stream.sealed_overlap)
+                    if stream.rollover_due and job.session.next_due:
+                        job.prepare_by = job.session.next_due
+        if self.trace_latency:
+            end = perf_counter()
+            for job in jobs:
+                if job.timing:
+                    job.timing.step(start, end, batch_rebuild, self.last_preparation)
         return len(ready), mixed, len(encoding)
 
     def _forward(self, ready, batched):
@@ -252,7 +306,38 @@ class DynamicBatcher:
 
     def _prepare(self, session):
         stream = self.streams.get(session)
-        return stream.prepare_overlap() if stream and not session.closed else 0
+        start = perf_counter()
+        try:
+            tokens = stream.prepare_overlap() if stream and not session.closed else 0
+        except Exception:
+            self.preparation_failures += 1
+            logging.getLogger(__name__).exception("Overlap prefill failed, using replay")
+            return 0, perf_counter() - start
+        return tokens, perf_counter() - start if tokens else 0.0
+
+    async def _wait_for_input(self):
+        # Give the sender a chance to submit any chunk already buffered behind
+        # the last result. Only defer until the earliest predicted arrival.
+        await asyncio.sleep(0)
+        if self.queue or not self.preparations:
+            return
+        now = perf_counter()
+        due = min((s.next_due for s in self.sessions if s.next_due > now), default=None)
+        if due and due - now < self.prepare_budget:
+            if self.latency_guard == "adaptive":
+                # Deferring behind a fresh batch can leave too little time before
+                # this stream rolls. Reserve the last idle slot for that overlap.
+                deadline = min(self.preparations.values())
+                if deadline <= due + self.urgent_after + self.prepare_budget:
+                    self.deadline_preparations += 1
+                    return
+            self.deferred_preparations += 1
+            self.available.clear()
+            try:
+                async with asyncio.timeout(due - now + 0.002):
+                    await self.available.wait()
+            except TimeoutError:
+                pass
 
     async def _schedule(self):
         loop = asyncio.get_running_loop()
@@ -260,16 +345,23 @@ class DynamicBatcher:
             if not self.queue:
                 if self.preparations:
                     # Only one stream per idle slot. Check for arrivals between windows.
-                    session, _ = self.preparations.popitem(last=False)
-                    try:
-                        self.prepared_tokens += await loop.run_in_executor(
-                            self.pool, self._prepare, session
-                        )
-                    except Exception:
-                        self.preparation_failures += 1
-                        logging.getLogger(__name__).exception(
-                            "Overlap prefill failed, using replay"
-                        )
+                    if self.latency_guard:
+                        await self._wait_for_input()
+                        if self.queue or not self.preparations:
+                            continue
+                    if self.latency_guard == "adaptive":
+                        session = min(self.preparations, key=self.preparations.__getitem__)
+                        del self.preparations[session]
+                    else:
+                        session, _ = self.preparations.popitem(last=False)
+                    start = perf_counter()
+                    n, duration = await loop.run_in_executor(self.pool, self._prepare, session)
+                    self.last_preparation = start, perf_counter()
+                    session.background_time += duration
+                    self.prepared_tokens += n
+                    if n:
+                        estimate = min(self.config.chunk_ms / 2000, duration * 1.25)
+                        self.prepare_budget = 0.75 * self.prepare_budget + 0.25 * estimate
                     continue
                 self.available.clear()
                 await self.available.wait()
@@ -281,7 +373,7 @@ class DynamicBatcher:
         while self.queue and len(self.queue) < min(self.max_batch_size, len(self.sessions)):
             if any(job.steps is not None for job in self.queue.values()):
                 return
-            remaining = deadline - monotonic()
+            remaining = deadline - perf_counter()
             if remaining <= 0:
                 return
             self.available.clear()
@@ -299,11 +391,15 @@ class DynamicBatcher:
             and self.consecutive_priority < 2
             and any(j.steps is None for j in self.queue.values())
         ):
-            threshold = monotonic() - 0.65 * self.config.chunk_ms / 1000
+            threshold = perf_counter() - self.urgent_after
+            overdue_input = self.latency_guard and any(
+                j.steps is None and j.arrived <= threshold for j in self.queue.values()
+            )
             urgent = [
                 j
                 for j in self.queue.values()
                 if j.steps is not None
+                and not overdue_input
                 and (j.rollover or j.arrived <= threshold)
                 and not j.future.done()
             ][: self.max_batch_size]
@@ -351,11 +447,13 @@ class DynamicBatcher:
         for job in jobs:
             if job.future.done():
                 continue
+            if job.rollover:
+                self.preparations.pop(job.session, None)
             if job.error is not None:
                 job.future.set_exception(job.error)
             elif job.result is not None:
                 if job.prepare:
-                    self.preparations[job.session] = None
+                    self.preparations[job.session] = job.prepare_by
                 job.future.set_result(job.result)
             else:
                 # New arrivals and older deferred streams are already ahead.

@@ -260,3 +260,53 @@ def test_urgent_continuation_cannot_keep_skipping_new_streams(echo, rollover):
             assert engine.metrics()["priority_steps"] == 2
 
     asyncio.run(run())
+
+
+def test_latency_guard_includes_backlogged_input_in_urgent_batch(echo):
+    from qwen_asr_streamkit.batching import _Job
+
+    async def run():
+        async with DynamicBatcher(
+            lambda: echo, CONFIG, warmup=False, latency_guard="adaptive"
+        ) as engine:
+            a, b = engine.open(), engine.open()
+            loop = asyncio.get_running_loop()
+            old = _Job(a, pcm("B"), loop.create_future(), arrived=-1)
+            rolling = _Job(b, pcm("C"), loop.create_future(), steps=iter(()), rollover=True)
+            engine.enqueue(old)
+            engine.enqueue(rolling)
+            assert engine._take_jobs() == [old, rolling]
+            assert engine.priority_steps == 0
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("mode", "deadline", "reserved"),
+    [("strict", 10.1, False), ("adaptive", 10.1, True), ("adaptive", float("inf"), False)],
+)
+def test_only_a_near_rollover_can_reserve_the_last_idle_slot(
+    echo, monkeypatch, mode, deadline, reserved
+):
+    import qwen_asr_streamkit.batching as batching
+
+    async def run():
+        async with DynamicBatcher(
+            lambda: echo,
+            CONFIG,
+            warmup=False,
+            latency_guard=mode,
+        ) as engine:
+            await asyncio.sleep(0)
+            preparing, peer = engine.open(), engine.open()
+            monkeypatch.setattr(batching, "perf_counter", lambda: 10)
+            peer.next_due = 10.003
+            engine.preparations[preparing] = deadline
+            await engine._wait_for_input()
+            assert engine.deadline_preparations == int(reserved)
+            assert engine.deferred_preparations == int(not reserved)
+            peer.close()
+            preparing.close()
+            assert not engine.preparations
+
+    asyncio.run(run())

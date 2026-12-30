@@ -36,6 +36,29 @@ def wav(samples=3200, rate=16000):
     return buf.getvalue()
 
 
+def test_mlx_residency_restores_previous_budget_after_failure(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from qwen_asr_streamkit.server import _wired_memory
+
+    calls = []
+    module = ModuleType("mlx")
+    core = module.core = ModuleType("mlx.core")
+    core.device_info = lambda: dict(max_recommended_working_set_size=2**30, memory_size=2**31)
+    core.set_wired_limit = lambda size: calls.append(size) or 100
+    monkeypatch.setitem(sys.modules, "mlx", module)
+    monkeypatch.setitem(sys.modules, "mlx.core", core)
+    with pytest.raises(RuntimeError), _wired_memory(512):
+        raise RuntimeError("load failed")
+    assert calls == [512 * 1024**2, 100]
+    with pytest.raises(ValueError), _wired_memory(1025):
+        pass
+    assert len(calls) == 2
+    with pytest.raises(ValueError, match="requires MLX"):
+        create_app(backend="torch", mlx_wired_mib=512)
+
+
 def test_fast_rollover_health_and_websocket_handoff(echo):
     config = StreamConfig(chunk_ms=200, segment_ms=400, overlap_ms=200, fast_rollover=True)
     echo.prefill_audio_kv = lambda cache, head, audio: cache.extend((*head, *audio[:, 0]))
@@ -55,6 +78,37 @@ def test_fast_rollover_health_and_websocket_handoff(echo):
         status = api.get("/health").json()
         assert status["fast_rollover"] and status["prepared_audio_tokens"] >= 1
         assert status["preparation_failures"] == 0
+
+
+@pytest.mark.parametrize("trace", [True, False])
+def test_socket_timings_are_opt_in_and_cover_the_whole_job(echo, trace):
+    config = StreamConfig(chunk_ms=200, segment_ms=400, overlap_ms=200, fast_rollover=True)
+    echo.prefill_audio_kv = lambda cache, head, audio: cache.extend((*head, *audio[:, 0]))
+    stages = "backlog dispatch requeue peer_kv kv handoff prefill decode publish".split()
+    with client(echo, config=config, trace_latency=trace, latency_guard="adaptive") as api:
+        with api.websocket_connect(WS) as ws:
+            ws.receive_json()
+            ws.send_bytes(pcm("B") + pcm("C") + pcm("A"))
+            ws.send_json({"type": "finish"})
+            results = [ws.receive_json() for _ in range(6)]
+            assert results[-1]["type"] == "done"
+            boundary, first = results[2:4]
+            assert "handoff" in boundary and "timing" not in boundary
+            assert first["end_ms"] == 600
+            for msg in results:
+                assert ("timing" in msg) == (trace and msg.get("compute_ms") is not None)
+                if "timing" in msg:
+                    t = msg["timing"]
+                    total = (t["sending_s"] - t["received_s"]) * 1000
+                    assert total == pytest.approx(sum(t[k + "_ms"] for k in stages), abs=0.002)
+            if trace:
+                t = first["timing"]
+                assert t["handoff_ms"] == boundary["handoff"]["compute_ms"]
+                assert t["rebuilt_tokens"] in (0, 1)
+                assert t["continuations"] == 5
+                assert first["replayed_audio"] == 0
+        status = api.get("/health").json()
+        assert status["trace_latency"] == trace and status["latency_guard"]
 
 
 def test_openapi_matches_package_version(echo):

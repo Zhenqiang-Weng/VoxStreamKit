@@ -80,6 +80,23 @@ def elapsed(t0):
     return round(1000 * (perf_counter() - t0), 3)
 
 
+def transport_times(event, due, sent_ms, now):
+    """Only meaningful on a shared host using the same perf_counter clock."""
+    if "timing" not in event:
+        return {}
+    trace = event["timing"].copy()
+    inbound = (trace.pop("received_s") - due) * 1000 - sent_ms
+    outbound = (now - trace.pop("sending_s")) * 1000
+    if min(inbound, outbound) < -0.001:
+        raise ValueError("Tracing needs a common monotonic clock on one host")
+    return dict(
+        **trace,
+        ingress_ms=round(inbound, 4),
+        return_ms=round(outbound, 4),
+        replayed_audio=event["replayed_audio"],
+    )
+
+
 async def session(url, t0, data, case, meta, updates, transcripts, handoffs, scheduled=None):
     raw = b"".join(data[i][1].tobytes() for i in case.ids)
     meta["open_ms"] = elapsed(t0)
@@ -172,6 +189,7 @@ async def session(url, t0, data, case, meta, updates, transcripts, handoffs, sch
                                 send_lag_ms=sent[int(end)],
                                 compute_ms=event["compute_ms"],
                                 confirm=int(end % 1000 == 0),
+                                **transport_times(event, due, sent[int(end)], now),
                             )
                         )
                 if kind == "final":

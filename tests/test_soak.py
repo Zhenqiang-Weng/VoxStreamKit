@@ -9,7 +9,41 @@ from benchmarks import m4_fusion
 from benchmarks.m4_fusion import overlap_times
 from benchmarks.score_alignment_soak import handoff_metrics, matched_rounds, schedule
 from benchmarks.score_rollover_soak import paired_previews, preview_summary
-from benchmarks.soak import RATE, plan, score
+from benchmarks.score_tail_soak import account, first_previews
+from benchmarks.soak import RATE, plan, score, transport_times
+from qwen_asr_streamkit.latency import RoundTiming
+
+
+def test_shared_batch_latency_is_disjoint_and_reconciles_with_the_client_clock():
+    trace = RoundTiming(1.002, 1.010, background=0.040, rebuild=0.020, rebuilt_tokens=52)
+    trace.step(1.030, 1.095, 0.025, (0.990, 1.020))
+    trace.step(1.100, 1.130, 0.010, None)
+    event = dict(timing=trace.payload(2, 1.135), replayed_audio=0)
+    extra = transport_times(event, 1, 1, 1.140)
+    row = dict(
+        **extra,
+        session=0,
+        lane=2,
+        end_ms=24200,
+        due_ms=24200,
+        confirm=0,
+        send_lag_ms=1,
+        lag_ms=140,
+    )
+    assert account(row) == dict(queue_ms=48, response_ms=10, residual_ms=0)
+    assert row["dispatch_in_kv_ms"] == 10 and row["background_kv_ms"] == 40
+    assert row["kv_ms"] == 20 and row["peer_kv_ms"] == 15
+    assert row["prefill_ms"] == 38 and row["decode_ms"] == 20
+    handoff = dict(session=0, lane=2, ordinal=0, end_ms=24000, compute_ms=2, prepared_audio=104)
+    samples = first_previews([handoff], [row])
+    assert samples[2, 0, 24200]["background_tokens"] == 52
+    with pytest.raises(ValueError, match="Missing retained"):
+        first_previews([dict(handoff, prepared_audio=52)], [row])
+    with pytest.raises(ValueError, match="Invalid round"):
+        account(dict(row, lag_ms=150))
+    with pytest.raises(ValueError, match="common monotonic"):
+        transport_times(event, 1, 1, 0.4)
+    assert transport_times({}, 1, 1, 2) == {}
 
 
 def test_four_stream_verification_excludes_every_development_recording(monkeypatch):

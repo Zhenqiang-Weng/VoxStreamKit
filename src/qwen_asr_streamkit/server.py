@@ -7,7 +7,7 @@ import logging
 import os
 import struct
 import wave
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict, replace
 from importlib.metadata import distribution
 from pathlib import Path
@@ -119,6 +119,7 @@ async def _receive(ws, queue, chunk_bytes, timeout):
         if msg["type"] == "websocket.disconnect":
             raise WebSocketDisconnect(msg["code"])
         if msg.get("bytes") is not None:
+            received = perf_counter()
             if finishing:
                 raise _InputError("Audio after finish")
             data = msg["bytes"]
@@ -126,7 +127,7 @@ async def _receive(ws, queue, chunk_bytes, timeout):
                 raise _InputError("Send 1 to 32000 bytes of PCM per binary message")
             buffer.extend(data)
             while len(buffer) >= chunk_bytes:
-                await queue.put(bytes(buffer[:chunk_bytes]))
+                await queue.put((bytes(buffer[:chunk_bytes]), received))
                 del buffer[:chunk_bytes]
             continue
         try:
@@ -140,14 +141,15 @@ async def _receive(ws, queue, chunk_bytes, timeout):
         if len(buffer) % 2:
             raise _InputError("Incomplete PCM16 sample")
         if buffer:
-            await queue.put(bytes(buffer))
+            await queue.put((bytes(buffer), received))
         await queue.put(None)
         finishing = True
 
 
 async def _socket_chunks(queue):
-    while (data := await queue.get()) is not None:
-        yield np.frombuffer(data, dtype="<i2")
+    while (item := await queue.get()) is not None:
+        data, received = item
+        yield np.frombuffer(data, dtype="<i2"), received
 
 
 async def _file_chunks(pcm, config, request=None):
@@ -156,12 +158,12 @@ async def _file_chunks(pcm, config, request=None):
         # StreamingResponse monitors disconnects itself. Only poll for plain JSON.
         if request is not None and await request.is_disconnected():
             raise HTTPException(499, "Disconnected")
-        yield pcm[offset : offset + chunk]
+        yield pcm[offset : offset + chunk], None
 
 
 async def _decode(session, chunks):
-    async for pcm in chunks:
-        for event in await session.feed(pcm):
+    async for pcm, received in chunks:
+        for event in await session.feed(pcm, received_at=received):
             yield event
     for event in await session.finish():
         yield event
@@ -192,13 +194,22 @@ async def _updates(session, chunks):
         )
         if e.handoff:
             message["handoff"] = asdict(e.handoff)
+        if e.stats and session.timing:
+            message["replayed_audio"] = e.stats.replayed_audio
         yield message
     yield dict(type="done", duration_ms=duration_ms, segments=segments, limit_hit=capped)
 
 
 async def _send(ws, queue, session, timeout):
+    handoff_ms = 0.0
     async for message in _updates(session, _socket_chunks(queue)):
         async with asyncio.timeout(timeout):
+            if session.timing:
+                if "handoff" in message:
+                    handoff_ms = message["handoff"]["compute_ms"]
+                if message.get("compute_ms") is not None:
+                    message["timing"] = session.timing.payload(handoff_ms, perf_counter())
+                    handoff_ms = 0.0
             await ws.send_json(message)
 
 
@@ -253,6 +264,25 @@ async def _exchange(ws, session, timeout):
         await asyncio.gather(reader, writer, return_exceptions=True)
 
 
+@contextmanager
+def _wired_memory(mib):
+    """Bound process-local MLX residency for the lifetime of this service."""
+    if not mib:
+        yield
+        return
+    import mlx.core as mx
+
+    size = mib * 1024**2
+    info = mx.device_info()
+    if not 0 < size <= info["max_recommended_working_set_size"] or size >= info["memory_size"]:
+        raise ValueError("Requested MLX wired memory exceeds the device limit")
+    previous = mx.set_wired_limit(size)
+    try:
+        yield
+    finally:
+        mx.set_wired_limit(previous)
+
+
 def create_app(
     *,
     model_dir=None,
@@ -267,6 +297,9 @@ def create_app(
     max_batch_size=4,
     max_sessions=8,
     batch_wait_ms=3.0,
+    trace_latency=False,
+    latency_guard=None,
+    mlx_wired_mib=0,
     idle_timeout=30.0,
     max_upload_mib=32,
     warmup=True,
@@ -276,6 +309,8 @@ def create_app(
     if idle_timeout <= 0 or max_upload_mib <= 0:
         raise ValueError("Timeout and upload limit must be positive")
     limit = max_upload_mib * 1024**2
+    if mlx_wired_mib and (mlx_wired_mib < 0 or resolve_backend(backend, device) != "mlx"):
+        raise ValueError("--mlx-wired-mib requires MLX and a nonnegative limit")
 
     def load():
         runtime = resolve_backend(backend, device)
@@ -295,16 +330,19 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app):
-        async with DynamicBatcher(
-            loader or load,
-            config,
-            max_batch_size=max_batch_size,
-            max_sessions=max_sessions,
-            wait_ms=batch_wait_ms,
-            warmup=warmup,
-        ) as engine:
-            app.state.engine = engine
-            yield
+        with _wired_memory(mlx_wired_mib):
+            async with DynamicBatcher(
+                loader or load,
+                config,
+                max_batch_size=max_batch_size,
+                max_sessions=max_sessions,
+                wait_ms=batch_wait_ms,
+                warmup=warmup,
+                trace_latency=trace_latency,
+                latency_guard=latency_guard,
+            ) as engine:
+                app.state.engine = engine
+                yield
 
     app = FastAPI(
         title="Qwen ASR StreamKit",
@@ -352,6 +390,7 @@ def create_app(
             backend=engine.name,
             max_upload_bytes=limit,
             mlx_prepacked=bool(getattr(engine.model, "prepacked", False)),
+            mlx_wired_mib=mlx_wired_mib,
             m4_tiled_batches=getattr(getattr(engine.model, "fusion", None), "tiled_batches", 0),
             m4_vector_batches=getattr(getattr(engine.model, "fusion", None), "vector_batches", 0),
             language=language,
@@ -488,6 +527,17 @@ def main(argv=None):
     p.add_argument("--max-batch-size", type=int, default=4, help="Streams per LM forward pass")
     p.add_argument("--max-sessions", type=int, default=8, help="Live sessions, including idle ones")
     p.add_argument("--batch-wait-ms", type=float, default=3.0, help="New-chunk coalescing delay")
+    p.add_argument("--trace-latency", action="store_true", help="Emit WebSocket round timings")
+    p.add_argument(
+        "--latency-guard",
+        nargs="?",
+        const="adaptive",
+        choices=("adaptive", "strict"),
+        help="Defer KV work near input deadlines, reserving the last idle slot in adaptive mode",
+    )
+    p.add_argument(
+        "--mlx-wired-mib", type=int, default=0, help="MLX resident memory budget (MiB, macOS 15+)"
+    )
     p.add_argument(
         "--idle-timeout", type=float, default=30, help="WebSocket I/O timeout in seconds"
     )

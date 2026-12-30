@@ -123,6 +123,36 @@ qwen-asr-streamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
 
 仅固定长度音频重叠支持此选项，可以搭配下文任一种文本对齐方式。缺少音频 KV 预建接口的后端仍会在换窗时重放保留音频。
 
+### 换窗调度与分段计时
+
+下面的开关用于排查多路实时输入的长尾延迟，默认全部关闭。M4 上可用[四路回放报告](benchmarks/TAIL_LATENCY.md)里的配置复测。
+
+~~~bash
+qwen-asr-streamkit serve --model models/Qwen3-ASR-0.6B-mlx-int8 --backend mlx \
+  --m4-compact --preview-cache --fast-rollover --batch-wait-ms 1 --max-batch-size 4 \
+  --latency-guard adaptive --mlx-wired-mib 1536 --trace-latency
+~~~
+
+- `--latency-guard strict` 从服务收到整块音频时计算等待时间，已积压的输入可以立即参与合批。下一块预计会在一次 KV 预建结束前到达时，调度器先等这块输入。没能提前完成的保留音频 KV 在换窗前单独补建。
+- `--latency-guard adaptive` 估算推迟一次的代价，按下一次换窗的先后顺序利用空闲时间。若让出当前空档可能赶不上换窗，就先完成紧迫的预建。已经排队的前台请求始终优先。省略模式名时使用 `adaptive`。音频 KV 预建需要 `--fast-rollover`。
+- `--mlx-wired-mib 1536` 在支持的 macOS 15 及以上版本给当前进程中的 MLX 设置 1536 MiB 内存驻留预算。该值不限制服务总内存，也无法保证全部权重驻留。服务退出时恢复原值。默认值 0 保持原有设置。
+- `--trace-latency` 在 WebSocket 常规音频更新中增加 `timing` 和 `replayed_audio`。不需要排查延迟时可以关闭，原有 `compute_ms` 字段保留。文件上传接口不发送这些分段计时。
+
+| `timing` 字段 | 计时范围 |
+| --- | --- |
+| `received_s`、`sending_s` | 服务端收到当前块末包、准备发送当前更新时的 Python `perf_counter()` 秒数。只在同一主机、同一时钟基准下与客户端时间戳相减 |
+| `backlog_ms` | 从收到末包到本路提交推理，包括等待上一轮完成 |
+| `dispatch_ms`、`requeue_ms` | 首次进入工作线程前的等待、后续解码步骤之间的等待 |
+| `peer_kv_ms`、`kv_ms` | 当前请求等待同批其他流补建 KV 的时间、本路现场补建时间 |
+| `handoff_ms` | 本路切换上下文的时间，与上一段 `final.handoff.compute_ms` 相同，只算一次 |
+| `prefill_ms` | 本批首步，包含编码、新音频和文字预填充、草稿验证及首个预测。若 `replayed_audio` 大于零，还包含合并重放的保留音频 |
+| `decode_ms`、`continuations` | 后续自回归批次总耗时及步数。首步即可结束时均为 0 |
+| `publish_ms` | 工作线程完成到服务准备发送，包含交接时先发送上一段定稿的时间 |
+| `background_kv_ms`、`dispatch_in_kv_ms` | 辅助统计。前者是提前进行的 KV 工作，后者是调度等待与后台预建的重叠部分，均不再加到本轮总耗时 |
+| `rebuilt_tokens` | 本路现场单独补建的音频 token 数。从 `handoff.prepared_audio` 减去此数可得到实际采用的后台预建量 |
+
+以上时间按请求实际经历的批次墙钟时间统计。共用同一批的不同流会看到重叠时间，不能跨流相加。服务端 `/health` 中的 `deferred_preparations`、`deadline_preparations` 和 `foreground_audio_tokens` 分别累计推迟预建、为临近换窗保留空档的次数和现场补建的 token 总数。
+
 ### 换窗时对齐文本
 
 在服务启动命令中追加 `--text-alignment attention`，可在 24 秒上下文中按实际保留的 8 秒音频校正文本切点。默认 `lexical` 只用临时字数估计。`/health` 和流式连接的 `ready` 均报告 `text_alignment`。

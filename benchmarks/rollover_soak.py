@@ -17,10 +17,21 @@ def main():
     parser.add_argument("--seed", type=int, default=20261229)
     parser.add_argument("--alignment", choices=("lexical", "attention"), default="lexical")
     parser.add_argument("--baseline", action="store_true", help="Disable fast rollover")
+    parser.add_argument("--trace-latency", action="store_true")
+    parser.add_argument(
+        "--latency-guard", nargs="?", const="adaptive", choices=("adaptive", "strict")
+    )
+    parser.add_argument("--mlx-wired-mib", type=int, default=0)
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
     with service(
-        args.model, args.alignment, args.out / "service.log", fast_rollover=not args.baseline
+        args.model,
+        args.alignment,
+        args.out / "service.log",
+        fast_rollover=not args.baseline,
+        trace_latency=args.trace_latency,
+        latency_guard=args.latency_guard,
+        mlx_wired_mib=args.mlx_wired_mib,
     ) as (url, pid):
         run = argparse.Namespace(url=url, pid=pid, seed=args.seed, out=args.out)
         asyncio.run(soak.run(run, fixed_clock=True))

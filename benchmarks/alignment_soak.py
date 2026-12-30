@@ -17,7 +17,16 @@ from .compare import distance
 
 
 @contextmanager
-def service(model, policy, log, *, fast_rollover=False):
+def service(
+    model,
+    policy,
+    log,
+    *,
+    fast_rollover=False,
+    trace_latency=False,
+    latency_guard=None,
+    mlx_wired_mib=0,
+):
     # Always own a fresh child, never reuse or shut down a developer's live server.
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -47,6 +56,12 @@ def service(model, policy, log, *, fast_rollover=False):
     ]
     if fast_rollover:
         argv.append("--fast-rollover")
+    if trace_latency:
+        argv.append("--trace-latency")
+    if latency_guard:
+        argv.extend(["--latency-guard", latency_guard])
+    if mlx_wired_mib:
+        argv.extend(["--mlx-wired-mib", str(mlx_wired_mib)])
     with log.open("w") as output:
         proc = subprocess.Popen(argv, stdout=output, stderr=subprocess.STDOUT)
         try:
@@ -61,6 +76,9 @@ def service(model, policy, log, *, fast_rollover=False):
                     status["text_alignment"] != policy
                     or not status["backend"].endswith("+compact")
                     or status["fast_rollover"] != fast_rollover
+                    or status["trace_latency"] != trace_latency
+                    or status["guard_policy"] != latency_guard
+                    or status["mlx_wired_mib"] != mlx_wired_mib
                 ):
                     raise ValueError(f"Unexpected configuration: {status}")
                 yield url, proc.pid
