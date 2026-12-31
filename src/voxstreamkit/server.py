@@ -28,12 +28,14 @@ from fastapi import (
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.datastructures import Headers
 
 from . import __version__
 from .backends import load_backend, resolve_backend
 from .batching import BusyError, DynamicBatcher
 from .stream import SAMPLE_RATE, StreamConfig
-from .translation import translation_service
+from .translation import LANGUAGES, translation_service
+from .tts import speech_service
 
 LOG = logging.getLogger(__name__)
 DEFAULT_CONFIG = StreamConfig(
@@ -70,16 +72,77 @@ class Transcription(BaseModel):
     limit_hit: bool
 
 
+class TranslationContext(BaseModel):
+    text: str = Field(min_length=1, max_length=120)
+    translation: str = Field(min_length=1, max_length=384)
+
+
 class TranslationRequest(BaseModel):
     text: str = Field(min_length=1, max_length=120)
     target_language: str
     draft: str = Field(default="", max_length=768)
+    context: TranslationContext | None = None
+    speech_budget: int | None = Field(default=None, ge=4, le=96, strict=True)
 
 
 class Translation(BaseModel):
     text: str
     target_language: str
     elapsed_ms: float
+
+
+class SpeechRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=768)
+    language: str = Field(max_length=8)
+    voice: str | None = Field(default=None, max_length=64)
+    playback_id: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class UploadLimit:
+    """Inspect headers only. Do not re-wrap the body or mask an interrupted PCM stream."""
+
+    def __init__(self, app, limit):
+        self.app = app
+        self.limit = limit
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["method"] == "POST":
+            size = Headers(scope=scope).get("content-length", "")
+            small = scope["path"] in {"/v1/text/translations", "/v1/audio/speech"}
+            maximum = 4096 if small else self.limit + 65536
+            if not size.isdecimal() or len(size) > 16:
+                response = JSONResponse({"detail": "Content-Length required"}, status_code=411)
+                return await response(scope, receive, send)
+            if int(size) > maximum:
+                response = JSONResponse({"detail": "Upload too large"}, status_code=413)
+                return await response(scope, receive, send)
+        await self.app(scope, receive, send)
+
+
+class SpeechResponse(StreamingResponse):
+    """Hold one speech slot until EOF or client disconnect, even before first yield."""
+
+    def __init__(self, worker, text, language, voice, playback_id):
+        self.worker = worker
+        super().__init__(
+            worker.blocks(text, language, voice, playback_id),
+            media_type="application/octet-stream",
+            headers={
+                "X-Audio-Encoding": "pcm_s16le",
+                "X-Sample-Rate": str(worker.backend.sample_rate),
+                "X-Channels": str(worker.backend.channels),
+                "Cache-Control": "no-store",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    async def __call__(self, scope, receive, send):
+        self.worker.active += 1
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.worker.active -= 1
+            await self.body_iterator.aclose()
 
 
 def _read_audio(file, limit):
@@ -307,6 +370,9 @@ def create_app(
     model_dir=None,
     translation_model=None,
     m4_translation=False,
+    tts_model=None,
+    tts_threads=1,
+    tts_loader=None,
     backend="auto",
     device="auto",
     language="zh",
@@ -355,6 +421,11 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app):
+        # Loading the translation and codec weights can leave the first ASR
+        # chunk cold. Warm the live path last, before accepting any audio.
+        defer_warmup = (
+            warmup and m4_translation and (tts_model is not None or tts_loader is not None)
+        )
         with _wired_memory(mlx_wired_mib):
             async with (
                 DynamicBatcher(
@@ -363,16 +434,20 @@ def create_app(
                     max_batch_size=max_batch_size,
                     max_sessions=max_sessions,
                     wait_ms=batch_wait_ms,
-                    warmup=warmup,
+                    warmup=warmup and not defer_warmup,
                     trace_latency=trace_latency,
                     latency_guard=latency_guard,
                 ) as engine,
                 translation_service(
-                    translation_model, language, max_sessions, m4=m4_translation
+                    translation_model, language, max_sessions, m4=m4_translation, engine=engine
                 ) as translator,
+                speech_service(tts_model, tts_threads, max_sessions, tts_loader) as speech,
             ):
+                if defer_warmup:
+                    await engine.prime()
                 app.state.engine = engine
                 app.state.translator = translator
+                app.state.speech = speech
                 yield
 
     app = FastAPI(
@@ -385,16 +460,7 @@ def create_app(
         ),
     )
 
-    @app.middleware("http")
-    async def limit_upload(request, call_next):
-        if request.method == "POST":
-            size = request.headers.get("content-length", "")
-            if not size.isdecimal() or len(size) > 16:
-                return JSONResponse({"detail": "Content-Length required"}, status_code=411)
-            maximum = 4096 if request.url.path == "/v1/text/translations" else limit + 65536
-            if int(size) > maximum:
-                return JSONResponse({"detail": "Upload too large"}, status_code=413)
-        return await call_next(request)
+    app.add_middleware(UploadLimit, limit=limit)
 
     @app.get("/demo", include_in_schema=False)
     @app.get("/", include_in_schema=False)
@@ -432,9 +498,28 @@ def create_app(
             language=language,
             translation_targets=translator.targets if translator else {},
             m4_translation=bool(translator and translator.m4),
+            tts=app.state.speech.info() if app.state.speech else None,
+            translation_priority=translator.priority.metrics()
+            if translator and translator.priority
+            else None,
             **_format(config),
             **engine.metrics(),
         )
+
+    @app.post("/v1/audio/speech", response_class=StreamingResponse)
+    async def synthesize(request: SpeechRequest):
+        """Stream one committed sentence as interleaved, headerless PCM16LE."""
+        speech = app.state.speech
+        if speech is None:
+            raise HTTPException(503, "Speech synthesis disabled")
+        text = request.text.strip()
+        if not text or request.language not in LANGUAGES:
+            raise HTTPException(422, "Expected non-empty text and a supported language")
+        if request.voice is not None and request.voice not in speech.backend.voices:
+            raise HTTPException(422, "Unknown voice")
+        if speech.active >= speech.capacity:
+            raise HTTPException(503, "Speech queue full", headers={"Retry-After": "1"})
+        return SpeechResponse(speech, text, request.language, request.voice, request.playback_id)
 
     @app.post("/v1/text/translations")
     async def translate(request: TranslationRequest, http: Request) -> Translation:
@@ -449,6 +534,12 @@ def create_app(
         if not text or "<｜" in text:
             raise HTTPException(422, "Expected plain text")
 
+        context = None
+        if request.context:
+            context = (request.context.text.strip(), request.context.translation.strip())
+            if any(not s or "<｜" in s or len(s.splitlines()) != 1 for s in context):
+                raise HTTPException(422, "Expected a single plain-text context pair")
+
         async def disconnect():
             # The request body has already been parsed. Stop the old decode when
             # a browser aborts its fetch during a language change or reset.
@@ -457,7 +548,14 @@ def create_app(
 
         start = perf_counter()
         try:
-            result = await translator.translate(text, target, request.draft, disconnect)
+            result = await translator.translate(
+                text,
+                target,
+                request.draft,
+                disconnect,
+                context=context,
+                speech_budget=request.speech_budget,
+            )
         except BusyError as exc:
             raise HTTPException(503, str(exc), headers={"Retry-After": "1"}) from exc
         except Exception as exc:
@@ -569,6 +667,8 @@ def main(argv=None):
     p.add_argument("--backend", choices=("auto", "mlx", "torch"), default="auto")
     p.add_argument("--device", choices=("auto", "cpu", "cuda", "mps"), default="auto")
     p.add_argument("--language", default="zh", help="Recognition language for all requests")
+    p.add_argument("--tts-model", help="Parent directory of the two MOSS-TTS-Nano ONNX folders")
+    p.add_argument("--tts-threads", type=int, default=1, help="CPU threads per TTS operation")
     p.add_argument(
         "--translation-model",
         help="Optional local HY-MT1.5-1.8B MLX directory for live text translation",

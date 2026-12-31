@@ -1,7 +1,8 @@
-import {Results, RATE} from "./session.mjs";
+import {Results, RATE, waitForOutput} from "./session.mjs";
 import {upload, live} from "./audio.mjs";
 import {signal, plot} from "./visuals.mjs";
 import {LiveTranslation} from "./translation.mjs";
+import {SpeechPlayer} from "./speech.mjs";
 
 const $ = id => document.getElementById(id);
 const wave = signal($("wave"));
@@ -43,15 +44,62 @@ const translation = new LiveTranslation(({text, pending, failed, waiting, draft,
   $("copyTranslation").disabled = $("downloadTranslation").disabled = !text || !!history || !!failed;
 });
 
+const speech = new SpeechPlayer(event => {
+  if (event.phase === "first") {
+    value("speechTime", event.receivedAt < event.committed ? "语音首包已预取" :
+      "语音首包 " + Math.round(event.at - event.committed) + " ms");
+    show("speechTime", true);
+  }
+  if (event.phase === "error") {
+    if (active) active.speechFailed = true;
+    notify("本句朗读失败，字幕继续更新");
+  }
+});
+translation.onCommit = span => speech.enqueue(span);
+translation.onPrepare = (span, signal, question) => speech.prepare(span, signal, question);
+translation.speechBusy = () => speech.running;
+translation.planSpeech = (text, language, nextReady) => speech.plan(text, language, nextReady);
+translation.onLanguageChange = () => {
+  show("speechTime", false);
+  return speech.switchLanguage();
+};
+translation.onReset = () => {
+  speech.reset();
+  show("speechTime", false);
+};
+function stopSpeech() {
+  translation.spoken = false;
+  translation.clearForecast();
+  speech.disable();
+  $("speak").setAttribute("aria-pressed", "false");
+  $("speak").title = "朗读新定稿的译文";
+  show("speechTime", false);
+}
+$("speak").onclick = async () => {
+  if (speech.context) return stopSpeech();
+  try {
+    await speech.enable();
+    if (!speech.context) return;
+    translation.spoken = true;
+    $("speak").setAttribute("aria-pressed", "true");
+    $("speak").title = "关闭朗读";
+    notify("按已确认的分句朗读，积压时自动加速。麦克风模式建议佩戴耳机");
+  } catch {
+    stopSpeech();
+    notify("无法开启语音播放");
+  }
+};
+
 function switchLanguage() {
   const target = $("target").value;
+  if (!target) stopSpeech();
   document.querySelector("main").classList.toggle("bilingual", !!target);
   show("translationPanel", !!target);
   value("resultTitle", target ? "原文" : "转写结果");
   value("targetName", health?.translation_targets?.[target] ?? "");
   $("translation").lang = target;
   $("translation").scrollTop = $("translation").scrollHeight;
-  translation.switchTarget(target, data.confirmed, !active);
+  translation.switchTarget(target, data.confirmed, !active || !!active.inputDone);
 }
 
 function setLanguages(targets = {}) {
@@ -74,6 +122,10 @@ async function checkService() {
     if (!response.ok) throw new Error("offline");
     health = await response.json();
     translation.useDrafts = !!health.m4_translation;
+    translation.useContext = !!health.m4_translation;
+    show("speak", !!health.tts);
+    speech.parallel = Math.min(2, health.tts?.capacity ?? 1);
+    if (!health.tts && speech.context) stopSpeech();
     setLanguages(health.translation_targets);
     const engine = health.backend.split("+")[0].split("/").join(" · ").toUpperCase();
     value("backend", engine);
@@ -142,6 +194,10 @@ function clear() {
 
 function finish(job, label, mode, message = "") {
   if (job !== active) return;
+  if (mode !== "done") {
+    speech.reset();
+    translation.cancel();
+  }
   active = null;
   data.draft = "";
   timer(data.duration);
@@ -181,7 +237,7 @@ async function start(mode, file) {
       results.update(event, performance.now());
       if (results.uploaded) timer(results.duration);
       if (event.type !== "ready") render();
-      translation.update(results.confirmed, event.type === "done");
+      translation.update(results.confirmed, event.type === "done", results.draft);
     },
     cancel() {
       controller.abort();
@@ -203,7 +259,13 @@ async function start(mode, file) {
   try {
     if (file) await upload(job, file, health?.max_upload_bytes ?? 32 * 1024 ** 2);
     else await live(job);
-    finish(job, "转写完成", "done", results.limited ? "部分轮次触及模型输出上限，请核对转写结果。" : "");
+    job.inputDone = true;
+    await waitForOutput(job, translation, speech);
+    const warnings = [];
+    if (results.limited) warnings.push("部分轮次触及模型输出上限，请核对转写结果。");
+    if (translation.failed.size) warnings.push("部分译文未完成，请重试翻译。");
+    if (job.speechFailed) warnings.push("部分译文朗读失败，请核对字幕。");
+    finish(job, "转写完成", "done", warnings.join(""));
   } catch (error) {
     if (controller.signal.aborted) return;
     const reason = failures[error.name] || failures[error.message] || error.message;
@@ -316,7 +378,7 @@ window.addEventListener("drop", e => {
   if (e.dataTransfer.files.length !== 1) return notify("请一次上传一个音频文件");
   start("file", e.dataTransfer.files[0]);
 });
-window.addEventListener("pagehide", () => active?.cancel());
+window.addEventListener("pagehide", () => { active?.cancel(); stopSpeech(); });
 clear();
 checkService();
 setInterval(() => { if (!document.hidden) checkService(); }, 15000);

@@ -144,6 +144,8 @@ class DynamicBatcher:
         self.preparation_failures = 0
         self.available = asyncio.Event()
         self.sessions: set[Session] = set()
+        # Optional notification to a co-located GPU client. Never wait for it.
+        self.asr_activity = None
         self.streams: dict[Session, Stream] = {}
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="asr")
         self.task = None
@@ -165,12 +167,19 @@ class DynamicBatcher:
         if self.max_batch_size > 1 and not hasattr(self.model, "forward_batch"):
             raise ValueError("This backend needs --max-batch-size 1")
         if self.warmup:
-            if hasattr(self.model, "warmup_attention"):
-                self.model.warmup_attention()
-            stream = Stream(self.model, self.config)
-            stream.feed(np.zeros(self.config.chunk_ms * SAMPLE_RATE // 1000, np.float32))
-            stream.finish()
+            self._prime()
         return self.model.name
+
+    def _prime(self):
+        if hasattr(self.model, "warmup_attention"):
+            self.model.warmup_attention()
+        stream = Stream(self.model, self.config)
+        stream.feed(np.zeros(self.config.chunk_ms * SAMPLE_RATE // 1000, np.float32))
+        stream.finish()
+
+    async def prime(self):
+        """Run deferred startup work on the ASR thread without admitting a client."""
+        await asyncio.get_running_loop().run_in_executor(self.pool, self._prime)
 
     async def __aenter__(self):
         try:
@@ -403,6 +412,10 @@ class DynamicBatcher:
         loop = asyncio.get_running_loop()
         while True:
             if not self.queue:
+                if self.asr_activity:
+                    now = perf_counter()
+                    due = min((s.next_due for s in self.sessions if s.next_due > now), default=0)
+                    self.asr_activity(False, due)
                 if self.preparations:
                     # Only one stream per idle slot. Check for arrivals between windows.
                     if self.latency_guard:
@@ -415,6 +428,8 @@ class DynamicBatcher:
                     else:
                         session, _ = self.preparations.popitem(last=False)
                     start = perf_counter()
+                    if self.asr_activity:
+                        self.asr_activity(True, 0)
                     n, duration = await loop.run_in_executor(self.pool, self._prepare, session)
                     self.last_preparation = start, perf_counter()
                     session.background_time += duration
@@ -425,6 +440,8 @@ class DynamicBatcher:
                     continue
                 self.available.clear()
                 await self.available.wait()
+            if self.asr_activity:
+                self.asr_activity(True, 0)
             await self._dispatch()
 
     async def _coalesce(self):

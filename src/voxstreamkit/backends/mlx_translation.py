@@ -60,12 +60,32 @@ class M4Translator:
         h = self.model.norm(x)
         return mx.argmax(self.model.embed_tokens.as_linear(h)[0], axis=-1)
 
-    def generate(self, prompt, draft, eos, cancelled, limit=192):
+    def _prefill(self, tokens, cache, checkpoint):
+        if checkpoint is None:
+            self.model(tokens, cache=cache)
+            return True
+        # Keep every row and the original KV boundaries. Split by depth,
+        # not by tokens, so attention and quantized matmul shapes stay fixed.
+        hidden = self.model.embed_tokens(tokens)
+        mask = create_attention_mask(hidden, cache[0])
+        for index, (layer, kv) in enumerate(zip(self.model.layers, cache, strict=True)):
+            if index and index % 8 == 0:
+                # MLX is lazy. Materialize this group before checking ASR
+                # so the entire prefill cannot enter the Metal queue at once.
+                mx.eval(hidden)
+                if checkpoint():
+                    return False
+            hidden = layer(hidden, mask, kv)
+        # The caller uses only the layer caches, not the last hidden state.
+        return True
+
+    def generate(self, prompt, draft, eos, cancelled, limit=192, *, prefill_checkpoint=None):
         cache = [KVCache() for _ in self.model.layers]
         output = []
         # Keep the assistant marker as a single decode step, matching the
         # reference prefill boundary even with low precision accumulators.
-        self.model(mx.array(prompt[:-1])[None], cache=cache)
+        if not self._prefill(mx.array(prompt[:-1])[None], cache, prefill_checkpoint):
+            return None
         token = self.step(mx.array(prompt[-1:]), cache)
         mx.async_eval(token)
         while len(output) < min(len(draft), limit - 1):

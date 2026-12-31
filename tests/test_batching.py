@@ -15,6 +15,27 @@ def pcm(c):
     return np.full(3200, ord(c), dtype=np.int16)
 
 
+def test_gpu_activity_covers_asr_dispatch_and_releases_after_the_last_step(echo):
+    from time import perf_counter
+
+    states = []
+
+    async def run():
+        async with DynamicBatcher(
+            lambda: echo, CONFIG, warmup=False, latency_guard="adaptive"
+        ) as engine:
+            engine.asr_activity = lambda busy, due: states.append((busy, due))
+            session = engine.open()
+            start = perf_counter()
+            await session.feed(pcm("A"), received_at=start)
+            assert (True, 0) in states
+            assert states[-1] == (False, start + 0.2)
+            await session.finish()
+            assert not states[-1][0]
+
+    asyncio.run(run())
+
+
 def test_new_stream_joins_a_decode_and_exits_early(echo):
     entered, release = Event(), Event()
     original = echo.forward

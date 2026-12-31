@@ -1,12 +1,24 @@
+const dangling = /(?:因为|所以|如果|但是|或者|比如说?|例如|就是说|叫做|需要|一个|一些|比较|跟着)[啊呢呃]?[，,]$/u;
+const followingQuestion = /^[，,。]([\p{Script=Han}]{2,12})[？?]/u;
+
 // Seal complete sentences once. Only the unfinished suffix changes between confirmations.
 // Count Unicode code points so the server's 120-character limit also holds for emoji.
-export function nextSpan(text) {
-  let span = "", count = 0;
+export function nextSpan(text, spoken = false, first = false) {
+  let span = "", count = 0, cjk = 0;
   for (const char of text) {
+    const previous = span.at(-1);
     span += char;
     count++;
+    // Only cross an irreversible speech boundary on confirmed source. Count
+    // ideographs separately so a mixed-language term isn't itself a clause.
+    if (spoken && /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(char)) cjk++;
+    const pause = /[，；;：]/u.test(char) || (char === "," && !/\d/u.test(previous));
+    // Keep a dangling connective or verb with its complement when possible.
+    const phrase = spoken && pause && (cjk >= (first ? 6 : 10) || count >= (first ? 22 : 38)) &&
+      !dangling.test(span);
     if (/[。！？!?\n]/u.test(char) ||
         (char === "." && (!text[span.length] || /\s/u.test(text[span.length]))) ||
+        phrase || (spoken && cjk >= 40) ||
         (count >= 48 && /[，,；;、\s]/u.test(char)) || count === 96) {
       return {span, sealed:true};
     }
@@ -14,10 +26,18 @@ export function nextSpan(text) {
   return {span, sealed:false};
 }
 
-async function request(text, target, signal, draft) {
+// Keep the displayed source and all its offsets intact. In speech mode avoid
+// turning isolated hesitation sounds into a whole utterance in the translation.
+function spokenSource(text) {
+  const cleaned = text.replace(/(^|[，。！？])[啊嗯呃哎]，/gu, "$1").replace(/[啊嗯呃](?=[，。！？])/gu, "")
+    .replace(/^就是说，(?=\p{Script=Han})/u, "");
+  return /[\p{L}\p{N}]/u.test(cleaned) ? cleaned : text;
+}
+
+async function request(text, target, signal, draft, context, speech_budget) {
   const response = await fetch("./v1/text/translations", {
     method:"POST", headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({text, target_language:target, draft}), signal,
+    body:JSON.stringify({text, target_language:target, draft, context, speech_budget}), signal,
   });
   if (!response.ok) throw new Error("Translation failed");
   const result = await response.json();
@@ -34,16 +54,41 @@ export class LiveTranslation {
     this.failed = new Set();
   }
 
+  get busy() { return !!this.controller || this.historyTimer != null; }
+
   reset(target = this.target) {
     this.spans = [];
     this.source = "";
+    this.target = null;
     return this.switchTarget(target, "", false);
   }
 
-  switchTarget(target, confirmed = this.source, final = this.final) {
+  cancel() {
+    this.clearForecast();
+    clearTimeout(this.historyTimer);
+    this.historyTimer = null;
     this.controller?.abort();
     this.controller = null;
+    this.translating = null;
+    this.backfilling = false;
+    this.onIdle?.();
+  }
+
+  switchTarget(target, confirmed = this.source, final = this.final) {
+    // The selector can be refreshed while the new translation is in flight.
+    // An identical notification must not cancel its pending speech cursor.
+    if (this.spoken && target && target === this.target &&
+        confirmed === this.source && final === this.final) return;
+    let resume;
+    if (this.spoken && this.target && target && target !== this.target &&
+        confirmed.startsWith(this.source) && this.onLanguageChange) {
+      const pending = this.spans[this.nextCommit]?.start ?? this.source.length;
+      resume = Math.min(pending, this.onLanguageChange().resume ?? Infinity);
+    } else this.onReset?.();
+    this.cancel();
+    this.historyAfter = performance.now() + 1400;
     this.target = target;
+    this.preview = "";
     this.elapsed = null;
     this.failed.clear();
     this.text = "";
@@ -52,6 +97,14 @@ export class LiveTranslation {
       return;
     }
     this.setSource(confirmed, final);
+    // Switching a language re-translates history for display only. An open
+    // sentence can still be spoken once it closes in the new language.
+    this.nextCommit = this.spans.length - Number(!!this.spans.length && !final && !this.spans.at(-1).sealed);
+    if (resume != null) {
+      const index = this.spans.findIndex(item => item.start === resume);
+      if (index >= 0) this.nextCommit = Math.min(this.nextCommit, index);
+    }
+    this.contextFrom = this.nextCommit;
     // Restore only exact hits when switching back, never an old incomplete
     // fragment of a sentence that grew while another language was active.
     for (const item of this.spans) {
@@ -62,6 +115,7 @@ export class LiveTranslation {
     const last = this.spans.length - 1 - Number(this.waiting);
     this.liveFrom = Math.max(0, this.spans.findLastIndex(
       (item, index) => index <= last && /[\p{L}\p{N}]/u.test(item.span)));
+    if (resume != null) this.liveFrom = Math.min(this.liveFrom, this.nextCommit);
     return this.run();
   }
 
@@ -79,10 +133,16 @@ export class LiveTranslation {
       start = tail.start;
     }
     while (start < confirmed.length) {
-      const {span, sealed} = nextSpan(confirmed.slice(start));
-      const item = start === tail?.start ? tail : {start, replies:new Map()};
+      // The separator following an already delivered body belongs to the
+      // next source span for coverage. Never speak it as a separate sentence.
+      const carry = Number(!!this.spans.at(-1)?.handoff && /[，,。]/u.test(confirmed[start]));
+      const part = nextSpan(confirmed.slice(start + carry), this.spoken, start === 0);
+      const span = confirmed.slice(start, start + carry) + part.span;
       const end = start + span.length;
-      Object.assign(item, {span, end, sealed});
+      // Enabling speech can split a previously longer open span. Invalidate
+      // its draft and detach any outstanding request for the longer text.
+      const item = start === tail?.start && end >= tail.end ? tail : {start, replies:new Map()};
+      Object.assign(item, {span, end, sealed:part.sealed, carry});
       this.spans.push(item);
       start = end;
     }
@@ -92,10 +152,182 @@ export class LiveTranslation {
     this.waiting = !!last && !last.sealed && !final && Array.from(last.span.trim()).length < 4;
   }
 
-  update(confirmed, final = false) {
-    if (!this.target || (confirmed === this.source && (!final || this.final))) return;
+  // The recognizer can hold punctuation for several seconds after every
+  // word of a long clause is stable. Two matching question previews may
+  // mark a break, but only confirmed words can cross the playback boundary.
+  sealBeforeQuestion(previous) {
+    const item = this.spans.at(-1);
+    if (!this.spoken || !this.useDrafts || this.final || !item || item.sealed ||
+        this.nextCommit !== this.spans.length - 1 || item.carry ||
+        dangling.test(item.span + "，")) return false;
+    // A long sentence may already have been split at a confirmed comma.
+    // Use the same ten-character minimum as a normal spoken clause for its
+    // closing part, never for a standalone fragment or after a full stop.
+    const leader = this.spans.at(-2);
+    const continuation = leader?.sealed && /[，,]$/u.test(leader.span) &&
+      leader.span.length + item.span.length >= 20 &&
+      (item.span.match(/\p{Script=Han}/gu)?.length ?? 0) >= 10;
+    if (item.span.length < 16 && !continuation) return false;
+    const question = followingQuestion.exec(this.preview)?.[1];
+    if (!question || !previous.startsWith(this.source) ||
+        followingQuestion.exec(previous.slice(item.end))?.[1] !== question ||
+        !/[几哪谁何怎吗呢么嘛吧]|多久|多少|能否|是否|是不是|有没有|能不能/u.test(question)) return false;
+    if (this.backfilling || this.translating === item) this.cancel();
+    // Supply only a local prosodic boundary to MT. Preserve the actual
+    // confirmed end offset for playback, accounting and subsequent updates.
+    const predicted = this.forecast?.span;
+    // For Japanese, translate a released thought as a complete sentence.
+    // A comma in a compact prompt can drop the subject of the clause.
+    item.handoff = this.target !== "ja" && predicted === item.span + "，" ? "，" : "。";
+    item.sealed = true;
+    item.replies.delete(this.target);
+    if (this.forecast?.span === item.span + item.handoff) this.forecast.question = true;
+    return true;
+  }
+
+  clearForecast(adopt = false) {
+    if (!adopt) this.forecast?.controller.abort();
+    this.forecast = null;
+    this.candidate = null;
+  }
+
+  plan(source, end) {
+    if (!this.spoken || !this.planSpeech) return;
+    // The preview may end in a spurious period. Use only a strong boundary
+    // or a second confirmed clause as evidence for a closely following turn.
+    const after = (this.source + this.preview).slice(end);
+    const nextReady = /[？！?!]/u.test(after) || this.source.length > end &&
+      nextSpan(this.source.slice(end), true).sealed;
+    return this.planSpeech(source, this.target, nextReady);
+  }
+
+  // Use idle translation time for one long clause seen in two consecutive
+  // previews. It is never attached to the caption cache before verification.
+  anticipate(preview) {
+    const pending = this.forecast;
+    const last = this.candidate;
+    if (pending) {
+      const {item, span} = pending;
+      if (!this.spoken || !(item.sealed || this.final ? span === item.span + (item.handoff ?? "") : span.startsWith(item.span))) {
+        this.clearForecast();
+      } else if (item.sealed || this.final || pending.question) return;
+    }
+    const item = this.spans.at(-1);
+    this.candidate = null;
+    if (!this.spoken || !this.useDrafts || this.final || !preview || !item ||
+        item.sealed || this.nextCommit !== this.spans.length - 1) return;
+    // A comma immediately after a connective can disappear on confirmation.
+    // Predict the continuous reading only in this private candidate. The
+    // source and the later, exact verification keep every confirmed mark.
+    const join = dangling.test(item.span + preview[0]);
+    const extended = item.span + (join ? preview.slice(1) : preview);
+    const candidate = nextSpan(extended, true, item.start === 0);
+    if (!candidate.sealed) return;
+    let {span} = candidate;
+    // A short question marks a rapid handoff. ASR may alternate between
+    // comma and full stop at the boundary. Only speculate on a previously
+    // observed full stop; adoption still requires an exact punctuation match.
+    const question = /^[^，,。.!！?？\n]{1,12}[?？]/u.test(extended.slice(span.length));
+    const continued = extended.length > span.length && last?.item === item && /[，,]$/u.test(span) &&
+      /[。.]$/u.test(last.span) && last.span.slice(0,-1) === span.slice(0,-1);
+    if (question && continued) span = last.span;
+    // Observe the first match even while some of the body is still a draft.
+    // Check the confirmed share only when actually admitting GPU work.
+    const following = extended.slice(span.length, span.length + 2);
+    this.candidate = {item, span, following};
+    if (last?.item !== item || (!continued && last.span !== span)) return;
+    const suffix = span.slice(item.span.length);
+    const ending = /^(?:\p{P}|[啊嗯呃][，。！？])$/u.test(suffix);
+    // Agreement on the first characters *after* a pause helps distinguish
+    // a real boundary from the recognizer's tentative terminal punctuation.
+    const sameTurn = following.length === 2 && following === last.following && last.span === span;
+    if (Array.from(span).length < (ending ? 12 : 18) ||
+        item.span.length < (sameTurn ? 9 : 10) ||
+        suffix.length > item.span.length + Number(sameTurn)) return;
+    // A stable, longer ending can supersede a premature full stop. Compute
+    // a compact alternative but require a question before using that budget.
+    // A tentative stop often becomes a comma just before the question
+    // mark arrives. Avoid preparing a long translation only to abandon it
+    // and restart the same clause with a tighter budget one round later.
+    const continuing = continued && following.length === 2 && suffix.length <= 4;
+    const anticipateQuestion = !question && !!this.planSpeech && span.length >= 20 &&
+      ((/[。.]$/u.test(span) && suffix.length > 4) || continuing);
+    if (anticipateQuestion && item.span.length < 0.6 * span.length) return;
+    let replacedStop = false;
+    if (this.forecast) {
+      if (question && pending.anticipateQuestion && pending.span === span) {
+        pending.question = true;
+        this.prepareForecast(pending);
+        return;
+      }
+      // Allow one strict extension. A string of tentative stops must not
+      // restart the worker on every preview while the speaker is still talking.
+      replacedStop = anticipateQuestion && !pending.replacedStop && /[。.]$/u.test(pending.span) &&
+        span.length > pending.span.length && span.startsWith(pending.span.slice(0,-1));
+      if (!question && !replacedStop && !continued) return;
+      this.clearForecast();
+      this.candidate = {item, span, following};
+    }
+    if (this.backfilling || (question && this.controller && this.translating === item)) {
+      this.cancel();
+      this.historyAfter = performance.now() + 1200;
+    }
+    if (this.controller) return;
+    const controller = new AbortController();
+    const context = this.contextFor(item);
+    const source = spokenSource(span.trim());
+    const plan = anticipateQuestion ? this.planSpeech(source, this.target, true)
+      : this.plan(source, item.start + span.length);
+    const task = {item, span, controller, context, source, plan, question, anticipateQuestion,
+      continuing, replacedStop};
+    this.forecast = task;
+    this.onForecast?.("start", item.start, item.start + span.length);
+    task.result = this.translateForecast(task);
+  }
+
+  prepareForecast(task) {
+    const {text, item, span, plan, controller, question} = task;
+    if (!text || this.forecast !== task || controller.signal.aborted || item.sealed || this.final) return;
+    const suffix = span.slice(item.span.length);
+    const nearEnd = span.length >= 14 && /^\p{P}$/u.test(suffix);
+    if (!question && ((task.anticipateQuestion && !task.continuing) ||
+        (!nearEnd && span.length < 20) || suffix.length > 4)) return;
+    this.onPrepare?.({text, language:this.target, start:item.start, end:item.start+span.length, plan},
+      controller.signal, question);
+  }
+
+  async translateForecast(task) {
+    const {source, context, controller, plan} = task;
+    try {
+      const text = await this.translate(source, this.target, controller.signal, undefined, context, plan?.budget);
+      task.text = text;
+      this.prepareForecast(task);
+      return text;
+    } catch {
+      return null; // A normal live request will retry a failed prediction.
+    }
+  }
+
+  update(confirmed, final = false, preview = "") {
+    if (!this.target) return;
     if (!confirmed.startsWith(this.source)) return this.switchTarget(this.target, confirmed, final);
-    this.setSource(confirmed, final);
+    if (final) {
+      // Finish history in the same pass as the last sentence. A deferred
+      // live timer must not run a second time after the page reports done.
+      clearTimeout(this.historyTimer);
+      this.historyTimer = null;
+    }
+    const changed = confirmed !== this.source || (final && !this.final);
+    const previous = this.source + this.preview;
+    this.preview = final ? "" : preview;
+    if (changed) this.setSource(confirmed, final);
+    const sealed = this.sealBeforeQuestion(previous);
+    this.anticipate(preview);
+    if (!changed && !sealed) return;
+    if (this.backfilling && (this.spans[this.nextCommit]?.sealed || final)) {
+      this.cancel();
+      this.historyAfter = performance.now() + 1200;
+    }
     // Coalesce changes while a request runs. Never queue a batch of history
     // requests ahead of the next live confirmation on the shared worker.
     if (this.controller) {
@@ -107,15 +339,25 @@ export class LiveTranslation {
 
   publish() {
     const separator = ["zh", "ja"].includes(this.target) ? "" : " ";
+    const speaking = this.spoken && this.useDrafts && !this.final && this.speechBusy?.();
     let live, background, gap = false, text = "", history = 0, latestEnd = 0;
     for (const [index, item] of this.spans.entries()) {
       const reply = item.replies.get(this.target);
-      const needsTranslation = !reply || reply.end !== item.end || (reply.speculative && this.final);
+      // In spoken mode small extensions of a visible draft can wait. Every
+      // sealed span still gets a fresh, complete decode.
+      const coalesce = this.spoken && !this.final && !item.sealed && reply &&
+        item.end > reply.end && item.end - reply.end < 5;
+      const anticipating = this.forecast?.item === item && !item.sealed && !this.final;
+      // Don't compete with the voice for a small draft or a minor rewrite.
+      // Confirmed clauses, forecasts and the final flush always stay eligible.
+      const defer = speaking && !item.sealed && (item.span.length < 12 || (reply && item.end - reply.end < 10));
+      const needsTranslation = !anticipating && !defer && (!reply || (!coalesce && reply.end !== item.end) ||
+        (reply.speculative && (this.final || item.sealed)));
       if (needsTranslation && !(this.waiting && item === this.spans.at(-1))) {
         if (index < this.liveFrom) {
           history++;
           if (!this.failed.has(item)) background = item;
-        } else if (!this.failed.has(item) && (!live || history)) {
+        } else if (!this.failed.has(item) && (!live || (history && !(this.spoken && live.sealed)))) {
           // While filling gaps, prefer the newest live sentence even if
           // several arrived during one request. Otherwise preserve FIFO.
           live = item;
@@ -134,11 +376,38 @@ export class LiveTranslation {
       latestEnd = reply.end;
     }
     this.text = text;
+    // Preserve source order even if the newest sentence was translated first.
+    // A draft can change from its very first word, so never read a partial reply.
+    while (this.nextCommit < this.spans.length) {
+      const item = this.spans[this.nextCommit];
+      if (!item.sealed && !this.final) break;
+      const reply = item.replies.get(this.target);
+      if (!this.failed.has(item)) {
+        if (!reply || reply.end !== item.end || reply.speculative) break;
+        if (/[\p{L}\p{N}]/u.test(reply.text)) {
+          this.onCommit?.({text:reply.text, language:this.target, start:item.start, end:item.end,
+            ...(reply.plan && {plan:reply.plan}), ...(reply.preparedEnd && {preparedEnd:reply.preparedEnd})});
+        }
+      }
+      this.nextCommit++;
+    }
     this.render({
       text, latestEnd, history, pending:!!live, waiting:this.waiting, elapsed:this.elapsed,
       failed:this.failed.size > 0, draft:!!text && !this.final && !this.spans.at(-1)?.sealed,
     });
-    return live ?? background;
+    return live ?? (this.forecast && !this.final ? null : background);
+  }
+
+  contextFor(item) {
+    if (!this.spoken && !this.useContext) return;
+    const index = this.spans.indexOf(item);
+    if (index <= this.contextFrom) return;
+    const previous = this.spans[index - 1];
+    const reply = previous.replies.get(this.target);
+    if (!previous.sealed || !reply || reply.speculative || reply.end !== previous.end ||
+        this.failed.has(previous) || !reply.text || reply.text.length > 384 ||
+        /[\r\n]/u.test(reply.text) || !/[\p{L}\p{N}]/u.test(reply.text)) return;
+    return {text:reply.source.replace(/[\r\n]+/gu, " "), translation:reply.text};
   }
 
   async run() {
@@ -148,8 +417,23 @@ export class LiveTranslation {
     this.failed.clear();
     try {
       for (let item = this.publish(); item; item = this.publish()) {
+        // Yield the shared GPU between history items. Leave the live path
+        // unlocked so a new confirmation need not wait for this timer.
+        const history = this.spoken && !this.final && item.start < this.spans[this.liveFrom]?.start;
+        const delay = this.historyAfter - performance.now();
+        if (history && (delay > 0 || this.speechBusy?.())) {
+          this.historyTimer ??= setTimeout(() => {
+            this.historyTimer = null;
+            this.run();
+          }, Math.max(delay, 250));
+          break;
+        }
         const {end, span} = item;
-        let text = span.trim();
+        const phrase = span.slice(item.carry) + (item.handoff ?? "");
+        let text = phrase.trim();
+        if (this.spoken) text = spokenSource(text);
+        const source = text;
+        let plan, preparedEnd;
         // A growing source can reorder the translation from the very first
         // word. Only offer a guess for a draft, never for a sealed/final span.
         const prior = item.replies.get(this.target);
@@ -158,7 +442,28 @@ export class LiveTranslation {
         if (/[\p{L}\p{N}]/u.test(text)) {
           const start = performance.now();
           try {
-            text = await this.translate(text, this.target, signal, draft);
+            this.backfilling = history;
+            this.translating = item;
+            const context = this.contextFor(item);
+            const task = this.forecast;
+            let prepared;
+            if (task?.item === item && (item.sealed || this.final)) {
+              if ((!task.anticipateQuestion || task.question) && task.span === phrase && task.source === source &&
+                  task.context?.text === context?.text && task.context?.translation === context?.translation) {
+                prepared = await task.result;
+                if (signal.aborted) return;
+                if (prepared) {
+                  plan = task.plan;
+                  if (item.handoff) preparedEnd = item.start + task.span.length;
+                  this.onForecast?.("hit", item.start, end);
+                }
+              }
+              this.clearForecast(!!prepared);
+            }
+            if (!prepared && (item.sealed || this.final) && item.start >= this.spans[this.nextCommit]?.start) {
+              plan = this.plan(source, end);
+            }
+            text = prepared || await this.translate(text, this.target, signal, draft, context, plan?.budget);
           } catch {
             if (signal.aborted) return;
             // A failed history item must not block newer sentences or spin.
@@ -168,10 +473,17 @@ export class LiveTranslation {
           if (signal.aborted) return;
           this.elapsed = performance.now() - start;
         }
-        item.replies.set(this.target, {text, end, speculative:!!draft});
+        item.replies.set(this.target, {text, source, end, speculative:!!draft, plan, preparedEnd});
+        if (history) this.historyAfter = performance.now() + 1200;
       }
     } finally {
-      if (!signal.aborted) this.controller = null;
+      if (!signal.aborted) {
+        this.translating = null;
+        this.backfilling = false;
+        this.controller = null;
+        if (this.final) this.clearForecast();
+        if (!this.busy) this.onIdle?.();
+      }
     }
   }
 }

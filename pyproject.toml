@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "voxstreamkit"
-version = "0.7.0"
-description = "Local streaming speech recognition and translation for Apple Silicon and cross-platform ASR"
+version = "0.8.0"
+description = "Local streaming speech recognition, translation and text-to-speech for Apple Silicon with cross-platform ASR"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{name = "VoxStreamKit contributors"}]
-keywords = ["speech", "streaming", "asr", "translation", "mlx", "pytorch"]
+keywords = ["speech", "streaming", "asr", "translation", "tts", "mlx", "pytorch"]
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.26,<3", "tokenizers>=0.22,<0.24"]
@@ -21,6 +21,7 @@ mlx = [
     "mlx-lm>=0.32.2,<0.33; sys_platform == 'darwin' and platform_machine == 'arm64'",
 ]
 mic = ["sounddevice>=0.5,<1"]
+tts = ["onnxruntime>=1.20,<2", "sentencepiece>=0.2,<1"]
 client = ["websockets>=14,<17"]
 api = [
     "fastapi>=0.115,<1",

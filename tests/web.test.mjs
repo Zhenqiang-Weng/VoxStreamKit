@@ -2,8 +2,10 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {runInNewContext} from "node:vm";
-import {Results, pcm16, sse, wav} from "../src/voxstreamkit/web/session.mjs";
+import {Results, pcm16, sse, waitForOutput, wav} from "../src/voxstreamkit/web/session.mjs";
 import {LiveTranslation, nextSpan} from "../src/voxstreamkit/web/translation.mjs";
+import {readPCM, SpeechPlayer, speechPlan, spokenText, targetTempo} from "../src/voxstreamkit/web/speech.mjs";
+import {MAX_TEMPO, PCMWindows, Tempo} from "../src/voxstreamkit/web/tempo.mjs";
 
 function begin(mode) {
   const session = new Results(mode);
@@ -316,4 +318,1200 @@ test("backfill errors do not block live updates and only holes are retried", asy
   assert.deepEqual(calls, ["新句。","老句。","又一行。","老句。"]);
   assert.equal(mt.text, "老句。新句。又一行。");
   assert.equal(states.at(-1).failed, false);
+});
+
+test("speech commits each new closed sentence once, excluding drafts and backfill", async () => {
+  const spoken = [];
+  const mt = new LiveTranslation(() => {}, (text, lang, signal, draft) => draft ? "draft" : lang + text);
+  mt.onCommit = span => spoken.push(span.text);
+  mt.useDrafts = true;
+  mt.reset("en");
+  await mt.update("第一句话");
+  await mt.update("第一句话的后半段");
+  assert.deepEqual(spoken, []);
+  await mt.update("第一句话的后半段。第二句。第三");
+  await mt.switchTarget("ja");
+  await mt.update("第一句话的后半段。第二句。第三句话");
+  await mt.update("第一句话的后半段。第二句。第三句话结尾");
+  mt.publish();
+  assert.deepEqual(spoken, ["en第一句话的后半段。", "en第二句。"]);
+  await mt.update(mt.source, true);
+  await mt.switchTarget("en");
+  assert.deepEqual(spoken, ["en第一句话的后半段。", "en第二句。", "ja第三句话结尾"]);
+});
+
+function pcmResponse(parts) {
+  return new Response(new ReadableStream({start(controller) {
+    for (const part of parts) controller.enqueue(new Uint8Array(part));
+    controller.close();
+  }}), {headers:{"X-Channels":"2", "X-Sample-Rate":"48000", "X-Audio-Encoding":"pcm_s16le"}});
+}
+
+test("only speech mode seals confirmed clauses early and never reads a draft or history", async () => {
+  const first = "我们讨论注意力机制，";
+  const second = "人们会优先关注醒目的红色杯子，";
+  const third = "然后再看书";
+  assert.equal(nextSpan(first).sealed, false);
+  assert.equal(nextSpan("啊，", true, true).sealed, false);
+  assert.equal(nextSpan("这是包含数字的一个长例子，", true).sealed, true);
+  assert.equal(nextSpan("The figure is more than 1,000 people", true, true).sealed, false);
+  const mt = new LiveTranslation(() => {}, (text, lang, signal, draft) => draft ? "draft" : lang + text);
+  const spoken = [];
+  mt.onCommit = span => spoken.push(span);
+  mt.spoken = mt.useDrafts = true;
+  mt.reset("en");
+  await mt.update("我们讨论注意");
+  await mt.update(first.slice(0, -1));
+  assert.deepEqual(spoken, []);
+  await mt.update(first);
+  assert.equal(spoken[0].text, "en" + first);
+  await mt.update(first + second + third);
+  await mt.switchTarget("ja");
+  await mt.update(mt.source, true);
+  await mt.switchTarget("en");
+  assert.deepEqual(spoken.map(s => s.text), ["en" + first, "en" + second, "ja" + third]);
+  assert.equal(spoken.map(s => mt.source.slice(s.start, s.end)).join(""), mt.source);
+});
+
+test("packet windows retain every channel and flush a partial final frame group", () => {
+  const windows = new PCMWindows();
+  const pcm = Int16Array.from({length:2800}, (_, i) => i);
+  const blocks = [];
+  for (const [start, frames] of [[0, 50], [50, 1350]]) {
+    const data = new DataView(pcm.buffer, start * 4, frames * 4);
+    blocks.push(...windows.push({data, rate:8000, channels:2, frames}));
+  }
+  blocks.push(windows.take());
+  assert.equal(windows.take(), undefined);
+  assert.deepEqual(blocks.map(b => b.frames), [640, 640, 120]);
+  assert.deepEqual(blocks.flatMap(b => [...new Int16Array(b.data.buffer, 0, b.frames * 2)]), [...pcm]);
+});
+
+test("an open dependent clause waits for its object and TTS punctuation keeps words and numbers", () => {
+  const stem = "这种本能的行为也会被叫做啊，";
+  assert.equal(nextSpan(stem, true).sealed, false);
+  assert.equal(nextSpan(stem + "不随意注意。", true).sealed, true);
+  assert.equal(spokenText("It’s 3.5, not 5…", "en"), "It's 3.5, not 5.");
+  assert.equal(spokenText("なぜですか？", "ja"), "なぜですか？");
+  assert.equal(spokenText("それでも、", "ja"), "それでも.");
+  assert.equal(spokenText("それでも。", "ja", true), "それでも。");
+  assert.equal(spokenText("なぜですか？", "ja", true), "なぜですか？");
+});
+
+test("a late response for a longer caption cannot seal a shorter speech clause", async () => {
+  const spoken = [];
+  let release;
+  const mt = new LiveTranslation(() => {}, text => {
+    if (!release) return new Promise(resolve => {release = resolve;});
+    return text;
+  });
+  mt.onCommit = span => spoken.push(span.text);
+  mt.reset("en");
+  const prefix = "这里先说第一部分，";
+  const old = mt.update(prefix + "下面再讲");
+  mt.spoken = true;
+  mt.update(prefix + "下面再讲第二部分。");
+  release("old");
+  await old;
+  assert.deepEqual(spoken, [prefix, "下面再讲第二部分。"]);
+});
+
+test("speech coalesces small draft updates and seals immediately when the clause closes", async () => {
+  const calls = [];
+  const mt = new LiveTranslation(() => {}, (text, lang, signal, draft) => {
+    calls.push([text, draft]);
+    return text;
+  });
+  mt.spoken = mt.useDrafts = true;
+  mt.reset("en");
+  await mt.update("先描述当天");
+  await mt.update("先描述当天的天气");
+  await mt.update("先描述当天的天气，");
+  assert.deepEqual(calls, [["先描述当天", undefined], ["先描述当天的天气，", undefined]]);
+});
+
+test("active speech coalesces drafts but cannot delay a question or suppress the final phrase", async () => {
+  const calls = [], spoken = [];
+  const mt = new LiveTranslation(() => {}, text => { calls.push(text); return text; });
+  mt.spoken = mt.useDrafts = true;
+  mt.speechBusy = () => true;
+  mt.onCommit = span => spoken.push(span.text);
+  mt.reset("en");
+  await mt.update("我们一起去看看");
+  assert.deepEqual(calls, []);
+  const body = "我们一起去看看图书馆里的那本书";
+  await mt.update(body);
+  await mt.update(body+"写了哪些内容");
+  assert.deepEqual(calls, [body]);
+  const full = body+"写了哪些内容。";
+  await mt.update(full+"为什么？然后");
+  assert.deepEqual(spoken, [full,"为什么？"]);
+  assert.deepEqual(calls, [body,full,"为什么？"]);
+  await mt.update(mt.source, true);
+  assert.deepEqual(spoken, [full,"为什么？","然后"]);
+});
+
+test("paced history yields to live speech and a reset cancels delayed work", async () => {
+  const calls = [], spoken = [];
+  const mt = new LiveTranslation(() => {}, (text, lang) => {
+    calls.push(text);
+    return lang + text;
+  });
+  mt.spoken = true;
+  mt.onCommit = s => spoken.push(s.text);
+  await mt.switchTarget("ja", "旧句。当前句。", false);
+  assert.deepEqual(calls, ["当前句。"]);
+  assert.ok(mt.historyTimer);
+  await mt.update("旧句。当前句。新句。");
+  assert.deepEqual(calls, ["当前句。", "新句。"]);
+  assert.deepEqual(spoken, ["ja新句。"]);
+  await mt.update(mt.source, true);
+  assert.equal(mt.text, "ja旧句。ja当前句。ja新句。");
+  assert.deepEqual(spoken, ["ja新句。"]);
+  mt.reset();
+  assert.equal(mt.historyTimer, null);
+});
+
+test("history waits for the playback queue, but live commits and the final flush do not", async () => {
+  const calls = [], spoken = [];
+  const mt = new LiveTranslation(() => {}, text => {calls.push(text); return text;});
+  mt.spoken = mt.useDrafts = true;
+  mt.speechBusy = () => true;
+  mt.onCommit = span => spoken.push(span.text);
+  await mt.switchTarget("ja", "旧句。近句。");
+  mt.historyAfter = 0;
+  await mt.run();
+  assert.deepEqual(calls, ["近句。"]);
+  await mt.update(mt.source+"为什么？");
+  assert.deepEqual(calls, ["近句。","为什么？"]);
+  await mt.update(mt.source,true);
+  assert.deepEqual(calls, ["近句。","为什么？","旧句。"]);
+  assert.deepEqual(spoken, ["为什么？"]);
+  mt.reset();
+});
+
+test("a live translation gets one exact sealed pair and never a draft or a backfill", async () => {
+  const calls = [], spoken = [];
+  const mt = new LiveTranslation(() => {}, (text, lang, signal, draft, context) => {
+    calls.push({text, lang, context});
+    return lang + text;
+  });
+  mt.onCommit = s => spoken.push(s);
+  mt.spoken = mt.useDrafts = true;
+  mt.reset("en");
+  await mt.update("啊，先看这个杯子啊，");
+  await mt.update(mt.source + "它是红色");
+  await mt.update(mt.source + "的。");
+  assert.equal(calls[0].context, undefined);
+  assert.deepEqual(calls.at(-1).context, {text:"先看这个杯子，", translation:"en先看这个杯子，"});
+  assert.equal(spoken[0].start, 0);
+  assert.equal(spoken[0].end, "啊，先看这个杯子啊，".length);
+  assert.equal(spoken[1].start, spoken[0].end);
+  await mt.switchTarget("ja");
+  await mt.update(mt.source + "然后看书。");
+  assert.equal(calls.at(-1).context, undefined);
+  await mt.update(mt.source + "这本很厚。");
+  assert.deepEqual(calls.at(-1).context, {text:"然后看书。", translation:"ja然后看书。"});
+  mt.reset();
+});
+
+test("caption-only context uses the unmodified source, and a correction drops the old pair", async () => {
+  const calls = [];
+  const mt = new LiveTranslation(() => {}, (text, language, signal, draft, context) => {
+    calls.push({text, context});
+    return "translated " + text;
+  });
+  mt.useContext = true;
+  mt.reset("en");
+  await mt.update("啊，第一句。第二句。");
+  assert.deepEqual(calls.at(-1).context, {text:"啊，第一句。", translation:"translated 啊，第一句。"});
+  await mt.update("修正了。另起一句。");
+  assert.equal(calls.find(c => c.text === "另起一句。").context, undefined);
+  await mt.update("修正了。另起一句。接着。再接着。");
+  assert.equal(calls.at(-1).context.text, "接着。");
+});
+
+test("speech keeps source offsets and meaning when removing an isolated hesitation", async () => {
+  const mt = new LiveTranslation(() => {}, text => text);
+  mt.spoken = true;
+  const spoken = [];
+  mt.onCommit = s => spoken.push(s);
+  mt.reset("en");
+  await mt.update("就是说，不能拿走这三个杯子。嗯？", true);
+  assert.deepEqual(spoken.map(s => s.text), ["不能拿走这三个杯子。", "嗯？"]);
+  assert.equal(spoken.at(-1).end, mt.source.length);
+});
+
+test("a verified forecast for a long clause is private until punctuation and source match", async () => {
+  const prefix = "我想在复杂的环境下找到", preview = "很值得关注的地方。";
+  const calls = [], spoken = [], events = [];
+  const mt = new LiveTranslation(() => {}, (text, target, signal, draft) => {
+    calls.push([text, draft]);
+    return "tr " + text;
+  });
+  mt.spoken = mt.useDrafts = true;
+  mt.onForecast = event => events.push(event);
+  mt.onCommit = span => spoken.push(span.text);
+  mt.reset("en");
+  await mt.update(prefix);
+  mt.update(prefix, false, preview);
+  assert.equal(calls.length, 1);
+  mt.update(prefix, false, preview + "后文");
+  await Promise.resolve();
+  assert.deepEqual(calls.at(-1), [prefix + preview, undefined]);
+  assert.equal(mt.text, "tr " + prefix);
+  assert.deepEqual(spoken, []);
+  await mt.update(prefix + preview.slice(0, 3));
+  await mt.update(prefix + preview);
+  await mt.update(prefix + preview, true);
+  assert.deepEqual(spoken, ["tr " + prefix + preview]);
+  assert.deepEqual(events, ["start", "hit"]);
+  assert.equal(calls.length, 2);
+});
+
+test("two matching previews can pretranslate a shorter clause awaiting only punctuation", async () => {
+  const body = "我们今天可以一起去参观这座图书馆";
+  const events = [], spoken = [], preparations = [];
+  const mt = new LiveTranslation(() => {}, text => "tr " + text);
+  mt.spoken = mt.useDrafts = true;
+  mt.onForecast = event => events.push(event);
+  mt.onCommit = span => spoken.push(span.text);
+  mt.onPrepare = span => preparations.push(span);
+  mt.reset("en");
+  await mt.update(body.slice(0, 7), false, body.slice(7) + "，后文");
+  assert.deepEqual(events, []);
+  await mt.update(body, false, "，后文");
+  assert.deepEqual(events, ["start"]);
+  assert.deepEqual(spoken, []);
+  assert.equal(preparations[0].text, "tr " + body + "，");
+  await mt.update(body + "，");
+  assert.deepEqual(events, ["start", "hit"]);
+  assert.deepEqual(spoken, ["tr " + body + "，"]);
+});
+
+test("a forecast is discarded if the context no longer matches at confirmation", async () => {
+  const last = "他们买了一个红杯子。", body = "他们今天可以一起去参观这座图书馆";
+  const events = [], spoken = [];
+  const mt = new LiveTranslation(() => {}, (text, target, signal, draft, context) =>
+    (context?.translation ?? "") + text);
+  mt.spoken = mt.useDrafts = true;
+  mt.onForecast = event => events.push(event);
+  mt.onCommit = span => spoken.push(span.text);
+  mt.reset("en");
+  await mt.update(last + body, false, "，");
+  await mt.update(last + body, false, "，");
+  await mt.update(last + body, false, "，");
+  assert.deepEqual(events, ["start"]);
+  mt.spans[0].replies.get("en").text = "updated";
+  await mt.update(last + body + "，");
+  assert.deepEqual(events, ["start"]);
+  assert.deepEqual(spoken, [last, "updated" + body + "，"]);
+});
+
+test("predicting a joined connective never drops a confirmed comma", async () => {
+  const prefix = "我们接下来仔细研究的就是说", end = "这几个例子，";
+  for (const comma of ["", "，"]) {
+    const spoken = [], events = [];
+    const mt = new LiveTranslation(() => {}, text => text);
+    mt.spoken = mt.useDrafts = true;
+    mt.onForecast = phase => events.push(phase);
+    mt.onCommit = span => spoken.push(span);
+    mt.reset("en");
+    await mt.update(prefix);
+    await mt.update(prefix, false, "，"+end+"然后");
+    await mt.update(prefix, false, "，"+end+"然后再");
+    assert.deepEqual(events, ["start"]);
+    const confirmed = prefix+comma+end;
+    await mt.update(confirmed);
+    assert.deepEqual(events, comma ? ["start"] : ["start","hit"]);
+    assert.deepEqual(spoken.map(s => [s.text,s.end]), [[confirmed,confirmed.length]]);
+  }
+});
+
+test("a hesitation or two matching following characters can support early translation", async () => {
+  for (const [prefix,tail] of [["请大家先看这一张图片","啊，"],["我们今天一起去看看","图书馆里新增的作品，"]]) {
+    const spoken = [], events = [];
+    const mt = new LiveTranslation(() => {}, text => text);
+    mt.spoken = mt.useDrafts = true;
+    mt.onForecast = phase => events.push(phase);
+    mt.onCommit = span => spoken.push(span);
+    mt.reset("en");
+    await mt.update(prefix);
+    await mt.update(prefix, false, tail+"然后");
+    await mt.update(prefix, false, tail+"然后再");
+    assert.deepEqual(events, ["start"]);
+    assert.deepEqual(spoken, []);
+    await mt.update(prefix+tail);
+    assert.deepEqual(events, ["start","hit"]);
+    assert.equal(spoken[0].end, prefix.length+tail.length);
+  }
+});
+
+test("verified speech uses the forecast's playback target without resubmitting after the queue drains", async () => {
+  const body = "我们今天可以一起去参观这座图书馆";
+  const calls = [], spoken = [];
+  const mt = new LiveTranslation(() => {}, (text, lang, signal, draft, context, budget) => {
+    calls.push({text, budget});
+    return text;
+  });
+  mt.spoken = mt.useDrafts = true;
+  mt.planSpeech = () => speechPlan(body, "en", 2.1);
+  mt.onCommit = span => spoken.push(span);
+  mt.reset("en");
+  await mt.update(body, false, "，下文");
+  await mt.update(body, false, "，下文");
+  assert.equal(calls[0].budget, undefined);
+  assert.ok(calls[1].budget > 0);
+  mt.planSpeech = () => undefined;
+  await mt.update(body + "，");
+  assert.equal(calls.length, 2);
+  assert.equal(spoken[0].plan.budget, calls[1].budget);
+  assert.equal(spoken[0].plan.backlogMs, 2100);
+});
+
+test("a stale forecast cannot replace a corrected ending or cross a language boundary", async () => {
+  const prefix = "我们现在看到的是其中一个", preview = "容易分辨的红色杯子。";
+  const spoken = [], pending = [];
+  const mt = new LiveTranslation(() => {}, (text, lang, signal) => {
+    if (text.endsWith(preview)) return new Promise(resolve => pending.push({signal, resolve}));
+    return lang + text;
+  });
+  mt.spoken = mt.useDrafts = true;
+  mt.onCommit = span => spoken.push(span.text);
+  for (const action of ["correct", "switch", "reset"]) {
+    mt.reset("en");
+    await mt.update(prefix);
+    mt.update(prefix, false, preview);
+    mt.update(prefix, false, preview);
+    if (action === "correct") await mt.update(prefix + "容易分辨的蓝色杯子。");
+    if (action === "switch") await mt.switchTarget("ja");
+    if (action === "reset") mt.reset();
+    assert.ok(pending.at(-1).signal.aborted);
+    pending.at(-1).resolve("stale");
+    await Promise.resolve();
+    assert.ok(!mt.text.includes("stale"));
+  }
+  assert.deepEqual(spoken, ["en" + prefix + "容易分辨的蓝色杯子。"]);
+});
+
+test("failed early translation is retried normally when its source becomes confirmed", async () => {
+  const prefix = "我们现在看到的是其中一个", preview = "容易分辨的红色杯子。";
+  const spoken = [];
+  let attempts = 0;
+  const mt = new LiveTranslation(() => {}, text => {
+    if (text.endsWith(preview) && !attempts++) throw new Error("temporary");
+    return "ok";
+  });
+  mt.spoken = mt.useDrafts = true;
+  mt.onCommit = span => spoken.push(span.text);
+  mt.reset("en");
+  await mt.update(prefix);
+  mt.update(prefix, false, preview);
+  mt.update(prefix, false, preview);
+  await mt.update(prefix + preview);
+  assert.deepEqual(spoken, ["ok"]);
+  assert.equal(attempts, 2);
+});
+
+test("a confirmed phrase preempts outstanding history without replaying it", async () => {
+  let finish, oldSignal;
+  const spoken = [];
+  const mt = new LiveTranslation(() => {}, (text, lang, signal) => {
+    if (text === "很久以前。" && !finish) {
+      oldSignal = signal;
+      return new Promise(resolve => {finish = resolve;});
+    }
+    return lang + text;
+  });
+  mt.spoken = true;
+  mt.onCommit = s => spoken.push(s.text);
+  await mt.switchTarget("en", "很久以前。上一句。", false);
+  mt.historyAfter = 0;
+  const old = mt.run();
+  await mt.update(mt.source + "最新一句。");
+  assert.ok(oldSignal.aborted);
+  finish("过期结果");
+  await old;
+  await mt.update(mt.source, true);
+  assert.deepEqual(spoken, ["en最新一句。"]);
+  assert.equal(mt.text, "en很久以前。 en上一句。 en最新一句。");
+  mt.reset();
+});
+
+test("pause compression preserves short pauses, quiet consonants and channel peaks", () => {
+  const tempo = new Tempo();
+  const window = () => ({rate:8000, channels:2, frames:640, data:new DataView(new ArrayBuffer(640 * 4))});
+  for (let i = 0; i < 2; i++) assert.equal(tempo.compact(window(), true).frames, 640);
+  assert.equal(tempo.compact(window(), true).frames, 160);
+  const transient = window();
+  transient.data.setInt16(160 * 4 + 2, -200, true);
+  const next = tempo.compact(transient, true);
+  assert.equal(next.frames, 480);
+  assert.equal(next.data.getInt16(2, true), -200);
+  assert.equal(tempo.trimmed, 0.08);
+  for (let i = 0; i < 4; i++) assert.equal(tempo.compact(window(), false).frames, 640);
+});
+
+test("overlap-add accelerates the clock without transposing a stereo tone", () => {
+  const tempo = new Tempo();
+  const rate = 48000, frames = 3840, frequency = 220;
+  const samples = [];
+  for (let i = 0; i < 15; i++) {
+    const pcm = new Int16Array(frames * 2);
+    for (let j = 0; j < frames; j++) {
+      pcm[2 * j] = 24000 * Math.sin(2 * Math.PI * (i * frames + j) * frequency / rate);
+      pcm[2 * j + 1] = -pcm[2 * j];
+    }
+    const block = {data:new DataView(pcm.buffer), frames, rate, channels:2};
+    assert.equal(tempo.process(block, 1), block);
+    const out = tempo.process(block, MAX_TEMPO);
+    for (let n = 0; n < out.frames; n++) {
+      const left = out.data.getInt16(4 * n, true);
+      assert.ok(Math.abs(left + out.data.getInt16(4 * n + 2, true)) <= 1);
+      samples.push(left);
+    }
+    assert.equal(samples.at(-1), pcm.at(-2));
+  }
+  const periods = samples.filter((v, i) => v >= 0 && samples[i - 1] < 0).length;
+  assert.ok(Math.abs(frequency - periods * rate / samples.length) < 3);
+  assert.ok(Math.abs(MAX_TEMPO - 15 * frames / samples.length) < 0.03);
+});
+
+test("length planning counts each outstanding sample once without changing tempo", () => {
+  const source = "我们今天一起去参观学校刚刚建成的图书馆。";
+  const p = new SpeechPlayer();
+  p.context = {currentTime:1};
+  p.until = 1.45;
+  p.speed = 1.5;
+  assert.equal(p.plan(source, "en", false), undefined);
+  assert.ok(p.plan(source, "ja", true).budget > p.plan(source, "en", true).budget);
+  p.queue = [
+    {done:true, estimate:8, consumed:2, ready:0.6},
+    {done:false, estimate:2.7, consumed:1.2, ready:1},
+  ];
+  const plan = p.plan(source, "en", false);
+  assert.equal(plan.backlogMs, 1850);
+  assert.ok(p.plan(source, "ja", false).budget >= speechPlan(source, "ja", 4).budget);
+  assert.ok(speechPlan("我们今天一起去参观图书馆。", "ja", 1.8).budget >
+    speechPlan("我们今天一起去参观图书馆。", "ja", 4).budget);
+  assert.equal(speechPlan("为什么？", "ja", 4), undefined);
+  const short = "明天去前面的图书馆里找这本书。";
+  assert.equal(speechPlan(short, "ja", 1.85, false, 250), undefined);
+  assert.equal(speechPlan(short, "ja", 2.1, false, 250), undefined);
+  assert.ok(speechPlan(short, "ja", 2.1, true, 250).budget > 0);
+  assert.equal(speechPlan("这一部分还有很多内容需要仔细阅读。","en",0), undefined);
+  for (const s of ["不要把耗时降低一半。","这台 M4 的性能不错。","请保留《演讲》这本书。","报价是 750 欧元。","每次只用一个过滤器。"]) {
+    assert.equal(speechPlan(s,"en",3,true), undefined);
+  }
+  assert.equal(p.speed, 1.5);
+  assert.equal(MAX_TEMPO, 1.90);
+});
+
+test("per-voice packet latency bounds when a short clause starts to need a budget", () => {
+  const p = new SpeechPlayer();
+  p.context = {currentTime:0};
+  p.until = 1.76;
+  const text = "我们今天一起去参观图书馆。";
+  assert.equal(p.plan(text, "en", false), undefined);
+  p.firstPackets = [300, 100, 200, 100];
+  assert.equal(Math.round(p.packetP95), 285);
+  assert.equal(p.plan(text, "en", false).reserveMs, 285);
+  assert.equal(speechPlan(text,"en",1.5,false,900), undefined);
+  assert.equal(speechPlan(text,"en",1.96,false,20).reserveMs, 100);
+  p.reset();
+  assert.equal(p.packetP95, 200);
+  assert.equal(p.plan(text, "en", false), undefined);
+});
+
+test("only a live speech clause gets a budget, never drafts or translated history", async () => {
+  const calls = [], spoken = [];
+  const mt = new LiveTranslation(() => {}, (text, lang, signal, draft, context, budget) => {
+    calls.push([text, lang, budget]);
+    return "new " + text;
+  });
+  mt.planSpeech = (text, lang, nextReady) => ({budget:nextReady ? 6 : 9});
+  mt.spoken = true;
+  mt.onCommit = event => spoken.push(event);
+  mt.reset("en");
+  await mt.update("大家一起");
+  assert.equal(calls.at(-1)[2], undefined);
+  await mt.update("大家一起去图书馆。", false, "为什么？");
+  assert.equal(calls.at(-1)[2], 6);
+  assert.equal(spoken[0].plan.budget, 6);
+  await mt.switchTarget("ja", mt.source, true);
+  assert.equal(calls.at(-1)[2], undefined);
+  assert.equal(spoken.length, 1);
+  mt.spoken = false;
+  mt.reset("en");
+  await mt.update("大家一起去博物馆。", true);
+  assert.equal(calls.at(-1)[2], undefined);
+});
+
+test("a short question displaces a stale preview but cannot authorize speculative speech", async t => {
+  const calls = [], events = [], blocks = [];
+  const player = new SpeechPlayer(e => events.push(e));
+  player.context = {currentTime:0};
+  player.schedule = b => { blocks.push(b); return 20; };
+  t.mock.method(globalThis, "fetch", async (url, {body}) => {
+    calls.push(JSON.parse(body).text);
+    return pcmResponse([new Uint8Array(15360*8).fill(12)]);
+  });
+  const mt = new LiveTranslation(() => {}, text => text);
+  mt.spoken = mt.useDrafts = true;
+  mt.planSpeech = (s, lang, ready) => ready ? {budget:10} : undefined;
+  mt.onPrepare = (...args) => player.prepare(...args);
+  mt.onCommit = span => player.enqueue(span);
+  mt.reset("en");
+  const stem = "我们现在一起看看这个例子", body = "里面有三个杯子";
+  await mt.update(stem);
+  for (const preview of ["里面有三个。","里面有三个。",body+"。",body+"，为什么？"]) {
+    await mt.update(stem, false, preview);
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(player.running, false);
+  assert.equal(events.length, 0);
+  assert.equal(blocks.length, 0);
+  assert.deepEqual(calls, [stem+body+"."]);
+  await mt.update(stem+body+"。为什么？");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [stem+body+".", "为什么？"]);
+  assert.equal(blocks[0].warm, true);
+  assert.deepEqual([...new Set(blocks.map(b=>b.source))], [0, (stem+body+"。").length]);
+  const first = events.find(e=>e.phase==="first");
+  assert.ok(first.receivedAt <= first.committed && first.at === first.committed);
+  assert.equal(first.plan.budget, 10);
+});
+
+test("a longer stable preview only uses its handoff budget with evidence of a question", async () => {
+  const stem = "我们现在一起看看这个例子里", body = "面有三个杯子";
+  for (const question of [true, false]) {
+    const calls = [], prepared = [], committed = [];
+    const mt = new LiveTranslation(() => {}, (text, lang, signal, draft, context, budget) => {
+      calls.push({text, signal, budget});
+      return budget ? "compact" : "regular";
+    });
+    mt.spoken = mt.useDrafts = true;
+    mt.onPrepare = (span, signal, ready) => prepared.push({span, signal, ready});
+    mt.planSpeech = (text, lang, ready) => ready ? {budget:9} : undefined;
+    mt.onCommit = span => committed.push(span);
+    mt.reset("en");
+    await mt.update(stem);
+    for (const ending of ["面有三个。","面有三个。",body+"。",body+"。"]) {
+      await mt.update(stem, false, ending);
+    }
+    assert.equal(calls.length, 3);
+    assert.ok(calls[1].signal.aborted);
+    assert.equal(calls[2].budget, 9);
+    assert.equal(prepared.length, 0);
+    if (question) {
+      await mt.update(stem, false, body+"，为什么？");
+      await mt.update(stem, false, body+"。为什么？");
+      assert.equal(calls.length, 3);
+      assert.equal(prepared.length, 1);
+      assert.equal(prepared[0].ready, true);
+      assert.equal(prepared[0].signal, calls[2].signal);
+    }
+    assert.equal(committed.length, 0);
+    await mt.update(stem+body+"。"+(question ? "为什么？" : ""));
+    assert.equal(committed[0].text, question ? "compact" : "regular");
+    assert.equal(calls[2].signal.aborted, !question);
+    assert.equal(calls.length, 4);
+  }
+});
+
+test("a premature period may be replaced once before the short question arrives", async () => {
+  const calls = [], prepared = [], spoken = [];
+  const mt = new LiveTranslation(() => {}, (text, lang, signal, draft, context, budget) => {
+    calls.push({text, signal, budget});
+    return text;
+  });
+  mt.spoken = mt.useDrafts = true;
+  mt.onPrepare = span => prepared.push(span);
+  mt.onCommit = span => spoken.push(span);
+  mt.planSpeech = (text, language, ready) => ready ? {budget:10} : undefined;
+  const prefix = "接下来我们再去看看图书馆里面", body = "新买回来的书";
+  mt.reset("en");
+  await mt.update(prefix);
+  for (const tail of [body, body+"本", body+"本架"]) {
+    await mt.update(prefix, false, tail+"。");
+    await mt.update(prefix, false, tail+"。");
+  }
+  assert.equal(calls.length, 3);
+  assert.equal(calls[1].budget, 10);
+  assert.equal(calls[2].text, prefix+body+"本。");
+  assert.equal(calls[1].signal.aborted, true);
+  assert.equal(prepared.length, 0);
+  await mt.update(prefix, false, body+"本。");
+  await mt.update(prefix, false, body+"本，为什么？");
+  assert.equal(prepared.length, 1);
+  assert.equal(spoken.length, 0);
+  await mt.update(prefix+body+"本。为什么？");
+  assert.deepEqual(spoken.map(c => c.text), [prefix+body+"本。", "为什么？"]);
+});
+
+test("the comma before an emerging question reuses one compact request and never speaks the preview", async () => {
+  const body = "原定傍晚从东站出发的最后一班地铁已经停运", tail = "了";
+  for (const question of [true, false]) {
+    const calls = [], commits = [];
+    const mt = new LiveTranslation(() => {}, (text, lang, signal, draft, context, budget) => {
+      calls.push({text, budget, signal});
+      return budget ? "compact" : "regular";
+    });
+    mt.spoken = mt.useDrafts = true;
+    mt.planSpeech = (text, lang, next) => next ? {budget:8} : undefined;
+    mt.onCommit = s => commits.push(s);
+    mt.reset("en");
+    await mt.update(body, false, tail + "。");
+    await mt.update(body, false, tail + "，还有");
+    await mt.update(body, false, tail + "，还有车");
+    if (question) await mt.update(body, false, tail + "，还有车吗？");
+    assert.equal(commits.length, 0);
+    assert.equal(calls.filter(c => c.budget).length, 1);
+    await mt.update(body + tail + "，还有", false, question ? "车吗？" : "其他安排。");
+    assert.equal(commits[0].text, question ? "compact" : "regular");
+    assert.equal(calls.find(c => c.budget).signal.aborted, !question);
+  }
+});
+
+test("an agreed short question releases only the confirmed body and carries the actual separator", async () => {
+  const body = "明天下午我们可以一起去参观新建的图书馆";
+  for (const separator of ["。", "，", ""]) {
+    const spoken = [];
+    const mt = new LiveTranslation(() => {}, text => "tr " + text);
+    mt.spoken = mt.useDrafts = true;
+    mt.onCommit = s => spoken.push(s);
+    mt.reset("en");
+    await mt.update(body, false, "，什么时候？");
+    await mt.update(body, false, "，几点去？");
+    assert.deepEqual(spoken, []);
+    await mt.update(body, false, "。几点去？");
+    // Retain the comma from the verified forecast as a prosody hint for MT.
+    assert.deepEqual(spoken.map(s => [s.start, s.end, s.text]), [[0, body.length, "tr " + body + "，"]]);
+    await mt.update(body + separator, false, "几点走？");
+    await mt.update(body + separator + "几点走？", true);
+    assert.equal(spoken.length, 2);
+    assert.equal(spoken[1].text, "tr 几点走？");
+    assert.equal(spoken[1].start, body.length);
+    assert.equal(spoken[1].end, mt.source.length);
+    assert.equal(mt.spans.map(s => s.span).join(""), mt.source);
+  }
+});
+
+test("a confirmed comma permits a shorter closing clause but a sentence boundary does not", async () => {
+  const first = "早上送来的那一批水果", second = "有一部分还没完全成熟";
+  for (const mark of ["，", "。"]) {
+    const commits = [];
+    const mt = new LiveTranslation(() => {}, text => text);
+    mt.spoken = mt.useDrafts = true;
+    mt.onCommit = s => commits.push(s);
+    mt.reset("en");
+    await mt.update(first + mark);
+    const body = first + mark + second;
+    for (let i = 0; i < 2; i++) await mt.update(body, false, "，怎么办？");
+    assert.equal(commits.length, mark === "，" ? 2 : 1);
+    await mt.update(body + "，怎么办？", true);
+    assert.equal(commits.length, 3);
+    assert.equal(commits[2].text, "怎么办？");
+    assert.equal(commits[1].end, commits[2].start);
+  }
+});
+
+test("Japanese handoffs translate a complete statement and invalidate an unfinished comma forecast", async () => {
+  const body = "昨天寄来的设备上没有贴可以核对的标签";
+  const commits = [], requests = [];
+  const mt = new LiveTranslation(() => {}, (text, lang, signal) => {
+    requests.push({text, signal});
+    return text;
+  });
+  mt.spoken = mt.useDrafts = true;
+  mt.onCommit = c => commits.push(c);
+  mt.reset("ja");
+  const prefix = body.slice(0, -2);
+  for (let i = 0; i < 2; i++) await mt.update(prefix, false, body.slice(-2)+"，谁来查？");
+  await mt.update(body, false, "，谁来查？");
+  await mt.update(body + "，谁来查？", true);
+  assert.ok(requests.find(r => r.text === body + "，").signal.aborted);
+  assert.deepEqual(commits.map(c => c.text), [body + "。", "谁来查？"]);
+  assert.equal(commits[0].end, body.length);
+});
+
+test("an unverified ending, dangling connector or caption-only session cannot release speech", async () => {
+  const body = "明天下午我们可以一起去参观新建的图书馆";
+  for (const [confirmed, preview, spoken] of [
+    [body, "新馆，几点去？", true], [body, "，开馆了。", true],
+    [body + "但是", "，几点去？", true], [body, "，几点去？", false],
+  ]) {
+    const commits = [];
+    const mt = new LiveTranslation(() => {}, text => text);
+    mt.spoken = spoken;
+    mt.useDrafts = true;
+    mt.onCommit = s => commits.push(s);
+    mt.reset("en");
+    await mt.update(confirmed, false, preview);
+    await mt.update(confirmed, false, preview);
+    assert.deepEqual(commits, []);
+  }
+});
+
+test("an early body can reuse verified prepared audio across a punctuation change and reset before the question", async t => {
+  const body = "明天下午我们可以一起去参观新建的图书馆";
+  const calls = [], events = [];
+  const player = new SpeechPlayer(event => events.push(event));
+  player.context = {currentTime:0};
+  player.schedule = () => 20;
+  t.mock.method(globalThis, "fetch", async (url, {body}) => {
+    calls.push(JSON.parse(body).text);
+    return pcmResponse([new Uint8Array(15360*8).fill(12)]);
+  });
+  const mt = new LiveTranslation(() => {}, (text, lang) => lang + text);
+  mt.spoken = mt.useDrafts = true;
+  mt.onCommit = s => player.enqueue(s);
+  mt.onPrepare = (...args) => player.prepare(...args);
+  mt.onReset = () => player.reset();
+  mt.reset("en");
+  const prefix = body.slice(0, -3);
+  for (let i = 0; i < 2; i++) await mt.update(prefix, false, body.slice(-3)+"。几点去？");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(player.prepared);
+  assert.equal(events.length, 0);
+  await mt.update(body, false, "，几点去？");
+  assert.equal(calls.length, 1);
+  const first = events.find(e => e.phase === "first");
+  assert.ok(first.receivedAt <= first.committed && first.end === body.length);
+  await mt.switchTarget("ja");
+  await mt.update(body+"，几点去？", true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ["en"+body+".", "ja几点去？"]);
+  assert.deepEqual(events.filter(e=>e.phase==="scheduled").map(e=>e.start), [0,body.length]);
+});
+
+test("a mismatched, failed, oversized or cancelled speculative buffer never plays", async t => {
+  const calls = [], heard = [];
+  const p = new SpeechPlayer();
+  p.context = {currentTime:0};
+  p.schedule = b => {heard.push(b.source); return 140;};
+  const span = {text:"A long phrase.", language:"en", start:0, end:30};
+  t.mock.method(globalThis, "fetch", async (url, {signal}) => {
+    calls.push(signal);
+    if (calls.length === 1) throw new Error("dropped");
+    return pcmResponse([new Uint8Array(15360*(calls.length===2 ? 38 : 1))]);
+  });
+  for (const reason of ["failed", "oversized", "reset", "source", "mismatch"]) {
+    const controller = new AbortController();
+    p.prepare(span, controller.signal, true);
+    await new Promise(resolve => setImmediate(resolve));
+    if (reason==="reset") p.reset();
+    if (reason==="source") controller.abort();
+    if (reason==="mismatch") {
+      p.enqueue({...span,start:1});
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.equal(p.prepared, null);
+  }
+  assert.ok(calls.slice(0,5).every(s=>s.aborted));
+  assert.deepEqual(heard,[1]);
+});
+
+test("pressure increases tempo and the player binds only a short horizon, flushing the rest on reset", async t => {
+  const job = {estimate:2, interval:3, wait:0};
+  assert.equal(targetTempo(job, false, 0), 1);
+  assert.equal(targetTempo(job, true, 0), MAX_TEMPO);
+  assert.equal(targetTempo({...job, opening:true}, true, 0), 1.60);
+  assert.ok(targetTempo(job, false, 3) > 1);
+  const events = [];
+  const p = new SpeechPlayer(e => events.push(e));
+  p.context = {currentTime:0};
+  p.schedule = b => {
+    const lead = p.lead;
+    p.until += b.frames / b.rate;
+    return 1000 * lead;
+  };
+  t.mock.method(globalThis, "fetch", async () => pcmResponse([new Uint8Array(48000 * 4)]));
+  p.enqueue({language:"en", text:"test"});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(p.lead >= 0.45 && p.lead <= 0.53);
+  assert.ok(p.running && p.queue[0].done && p.timer);
+  p.reset();
+  assert.equal(p.running, false);
+  assert.equal(p.timer, null);
+  assert.ok(events.find(e => e.phase === "cancel").pending > 0.45);
+});
+
+test("split stereo samples survive arbitrary HTTP boundaries and truncation is detected", async () => {
+  const frames = [];
+  for await (const block of readPCM(pcmResponse([[1], [2, 3, 4, 5], [6], [7, 8]]))) {
+    assert.equal(block.rate, 48000);
+    assert.equal(block.frames, 1);
+    frames.push(block.data.getInt16(0, true), block.data.getInt16(2, true));
+  }
+  assert.deepEqual(frames, [513, 1027, 1541, 2055]);
+  await assert.rejects(readPCM(pcmResponse([[1, 2]])).next(), /truncated/);
+});
+
+function audioClock() {
+  return {
+    currentTime:0, scheduled:[],
+    async close() { this.state = "closed"; },
+    createBuffer(channels, frames, rate) {
+      return {duration:frames/rate, getChannelData:()=>new Float32Array(frames)};
+    },
+    createBufferSource() {
+      const node = {
+        connect(){}, start(at){this.at = at;}, stop(){this.stopped = true;},
+      };
+      this.scheduled.push(node);
+      return node;
+    },
+  };
+}
+
+test("input done waits for pending translation, synthesis, and the last audible node", async t => {
+  const phases = [], requests = [], p = new SpeechPlayer();
+  const ctx = p.context = audioClock();
+  const mt = new LiveTranslation(() => {}, text => new Promise(resolve => requests.push({text, resolve})));
+  mt.spoken = true;
+  mt.onCommit = span => p.enqueue(span);
+  const streams = [];
+  t.mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
+    start(controller) { streams.push(controller); },
+  }), {headers:{"X-Channels":"2","X-Sample-Rate":"48000","X-Audio-Encoding":"pcm_s16le"}}));
+  const step = () => new Promise(resolve => setImmediate(resolve));
+  await mt.reset("en");
+  mt.update("第一句。");
+  mt.update("第一句。最后一句", true);
+  const job = {signal:new AbortController().signal, state:label => phases.push(label)};
+  const done = waitForOutput(job, mt, p).then(() => phases.push("done"));
+  assert.deepEqual(phases, ["正在完成翻译"]);
+  requests[0].resolve("First.");
+  await step();
+  assert.equal(requests[1].text, "最后一句");
+  requests[1].resolve("Last.");
+  await step();
+  assert.equal(phases.at(-1), "正在播完译文");
+  for (const i of [0,1]) {
+    streams[i].enqueue(new Uint8Array(15360).fill(12));
+    streams[i].close();
+    await step();
+  }
+  assert.ok(!p.running && p.busy);
+  assert.equal(ctx.scheduled.length, 2);
+  ctx.scheduled[0].onended();
+  await step();
+  assert.equal(phases.at(-1), "正在播完译文");
+  ctx.scheduled[1].onended();
+  await done;
+  assert.deepEqual(phases, ["正在完成翻译", "正在播完译文", "done"]);
+  assert.ok(!p.busy && !mt.busy);
+});
+
+test("final history is translated immediately and only the live ending is spoken", async () => {
+  const mt = new LiveTranslation(()=>{}, text => "en " + text);
+  const p = new SpeechPlayer(), spoken = [];
+  mt.spoken = true;
+  mt.onCommit = span => spoken.push(span.text);
+  await mt.switchTarget("en", "旧句。最新句。尾", false);
+  assert.ok(mt.historyTimer);
+  mt.update(mt.source, true);
+  await waitForOutput({signal:new AbortController().signal, state:()=>{}}, mt, p);
+  assert.equal(mt.text, "en 旧句。 en 最新句。 en 尾");
+  assert.deepEqual(spoken, ["en 尾"]);
+  assert.equal(mt.historyTimer, null);
+});
+
+test("cancelling while waiting for speech detaches the waiter without blocking another session", async () => {
+  const p = new SpeechPlayer(), mt = new LiveTranslation(()=>{});
+  p.context = audioClock();
+  p.synthesize = () => {};
+  p.enqueue({text:"Pending.", language:"en", start:0});
+  const controller = new AbortController();
+  const wait = waitForOutput({signal:controller.signal, state:()=>{}}, mt, p);
+  assert.ok(p.onIdle);
+  controller.abort();
+  await wait;
+  assert.equal(p.onIdle, null);
+  p.reset();
+  await waitForOutput({signal:new AbortController().signal, state:assert.fail}, mt, p);
+});
+
+test("a language switch during the tail waits for the replacement translation", async () => {
+  let release;
+  const mt = new LiveTranslation(()=>{}, (text, target) => target === "ja"
+    ? new Promise(resolve => { release = resolve; }) : "Last.");
+  const p = new SpeechPlayer(), phases = [];
+  p.context = audioClock();
+  p.synthesize = () => {};
+  mt.spoken = true;
+  mt.onCommit = span => p.enqueue(span);
+  mt.onLanguageChange = () => p.switchLanguage();
+  await mt.reset("en");
+  await mt.update("最后一句", true);
+  const done = waitForOutput({signal:new AbortController().signal, state:s => phases.push(s)}, mt, p);
+  const switched = mt.switchTarget("ja");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(phases, ["正在播完译文", "正在完成翻译"]);
+  release("最後の一文。");
+  await switched;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(phases.at(-1), "正在播完译文");
+  assert.equal(p.queue[0].span.language, "ja");
+  p.disable();
+  await done;
+  assert.equal(p.busy, false);
+});
+
+test("long opening holds a bounded reserve, including early EOF and a stalled producer", async t => {
+  let send;
+  const block = new Uint8Array(15360).fill(12);
+  t.mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
+    start(controller){ send = controller; controller.enqueue(block); },
+  }), {headers:{"X-Channels":"2", "X-Sample-Rate":"48000", "X-Audio-Encoding":"pcm_s16le"}}));
+  for (const mode of ["ready", "eof", "slow"]) {
+    const events = [], p = new SpeechPlayer(e => events.push(e));
+    const ctx = p.context = audioClock();
+    p.enqueue({text:"A sufficiently long first sentence to need a reserve at startup.", start:0, language:"en"});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ctx.scheduled.length, 0);
+    assert.ok(p.timer);
+    if (mode === "ready") for (let i = 1; i < 12; ++i) send.enqueue(block);
+    if (mode === "eof") send.close();
+    if (mode === "slow") {
+      p.queue[0].committed -= 610;
+      p.pump();
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(ctx.scheduled.length > 0);
+    const buffered = events.filter(e => e.phase === "buffered");
+    assert.equal(buffered.length, 1);
+    assert.equal(Math.round(buffered[0].reserve * 1000), mode === "ready" ? 960 : 80);
+    if (mode !== "eof") send.close();
+    p.reset();
+    assert.equal(p.timer, null);
+  }
+});
+
+test("the long opening absorbs a 660 ms delivery stall without speeding through its reserve", t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  function replay(after, interval, opening, tick = 5) {
+    now = 0;
+    const p = new SpeechPlayer(), ctx = p.context = audioClock();
+    p.synthesize = () => {};
+    p.enqueue({text:"A long opening sentence, immediately followed by a short question.", language:"en", start:0});
+    const head = p.queue[0];
+    assert.equal(head.opening, true);
+    head.opening = opening;
+    const data = new DataView(new Uint8Array(15360).fill(8).buffer);
+    // One 80 ms codec frame per interval, except at the measured stall.
+    // Drive both the packet and timer paths on a deterministic audio clock.
+    let i = 0;
+    for (; now < 10000 && p.running; now += tick) {
+      ctx.currentTime = now/1000;
+      if (i < 94 && now >= interval*i + (i >= after ? 660 - interval : 0)) {
+        head.pending.push({frames:3840, channels:2, rate:48000, data});
+        head.ready += 0.08;
+        head.done = ++i === 94;
+      }
+      p.pump();
+      if (opening) assert.ok(p.speed <= 1.60);
+    }
+    p.reset();
+    const nodes = ctx.scheduled;
+    assert.equal(nodes.length, 94);
+    return Math.max(...nodes.slice(1).map((b, j) => b.at - nodes[j].at - nodes[j].buffer.duration));
+  }
+  for (const after of [21, 46]) assert.ok(replay(after, 55, false) > 0.4);
+  for (const after of [3, 12, 21, 46, 74]) {
+    for (const interval of [42, 48, 55, 60]) {
+      for (const tick of [5, 10]) {
+        assert.ok(replay(after, interval, true, tick) < 0.001,
+          `stall at packet ${after}, interval ${interval} ms, timer step ${tick} ms`);
+      }
+    }
+  }
+});
+
+test("switching before the first audible frame preserves the opening reserve for the new voice", () => {
+  const p = new SpeechPlayer();
+  const ctx = p.context = audioClock();
+  p.synthesize = () => {};
+  const span = {start:42, text:"Short.", language:"en"};
+  const frame = {frames:3840, channels:2, rate:48000, data:new DataView(new ArrayBuffer(15360))};
+  p.enqueue(span);
+  Object.assign(p.queue[0], {pending:[frame], ready:0.08, done:true});
+  p.pump();
+  assert.ok(ctx.scheduled[0].at > ctx.currentTime);
+  assert.deepEqual(p.switchLanguage(), {keep:undefined, resume:42});
+  assert.ok(ctx.scheduled[0].stopped);
+  const long = {...span, language:"ja", text:"明日の朝一番のバスは公園の南側の入り口から出発する予定です。"};
+  p.enqueue(long);
+  Object.assign(p.queue[0], {pending:[frame], ready:0.08});
+  p.pump();
+  assert.equal(ctx.scheduled.length, 1);
+  assert.ok(p.timer);
+  assert.deepEqual(p.switchLanguage(), {keep:undefined, resume:42});
+  assert.equal(p.timer, null);
+  p.enqueue({...long, language:"zh"});
+  assert.ok(p.queue[0].opening);
+  p.reset();
+});
+
+test("target switch finishes the audible sentence and retargets a fully scheduled future sentence", async t => {
+  const p = new SpeechPlayer(), mt = new LiveTranslation(()=>{}, (text, lang) => lang + text);
+  const ctx = p.context = audioClock();
+  const requested = [], changes = [];
+  t.mock.method(globalThis, "fetch", async (url, {body}) => {
+    requested.push(JSON.parse(body).language);
+    return pcmResponse([new Uint8Array(15360).fill(8)]);
+  });
+  mt.spoken = true;
+  mt.onCommit = s => p.enqueue(s);
+  mt.onReset = () => p.reset();
+  mt.onLanguageChange = () => {
+    const result = p.switchLanguage();
+    changes.push(result);
+    return result;
+  };
+  mt.reset("en");
+  await mt.update("首句。后句。", true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(p.queue.length, 0);
+  const [first, future] = ctx.scheduled;
+  ctx.currentTime = first.at + 0.03;
+  const switching = mt.switchTarget("ja");
+  await mt.switchTarget("ja");
+  await switching;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(changes, [{keep:0,resume:3}]);
+  assert.deepEqual(requested, ["en","en","ja"]);
+  assert.ok(!first.stopped && future.stopped);
+  assert.equal(ctx.scheduled[2].at, first.at + first.buffer.duration);
+  mt.reset();
+  assert.ok(first.stopped && ctx.scheduled[2].stopped);
+  assert.equal(p.onClock.size, 0);
+});
+
+test("rapid switches preserve streaming synthesis and discard unplayed prefetch", async t => {
+  const p = new SpeechPlayer(), calls = [];
+  const ctx = p.context = audioClock();
+  p.parallel = 2;
+  const block = new Uint8Array(15360).fill(8);
+  t.mock.method(globalThis, "fetch", async (url, {signal}) => new Response(new ReadableStream({
+    start(stream) { calls.push({signal,stream}); stream.enqueue(block); },
+  }), {headers:{"X-Channels":"2", "X-Sample-Rate":"48000", "X-Audio-Encoding":"pcm_s16le"}}));
+  p.enqueue({start:20, end:24, text:"First.", language:"en"});
+  p.enqueue({start:24, end:28, text:"Second.", language:"en"});
+  await new Promise(resolve => setImmediate(resolve));
+  ctx.currentTime = ctx.scheduled[0].at + 0.01;
+  assert.deepEqual(p.switchLanguage(), {keep:20, resume:24});
+  assert.deepEqual(p.switchLanguage(), {keep:20, resume:undefined});
+  assert.ok(!calls[0].signal.aborted && calls[1].signal.aborted);
+  calls[0].stream.enqueue(block);
+  for (const {stream} of calls) stream.close();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ctx.scheduled.length, 2);
+  assert.equal(ctx.scheduled[1].at, ctx.scheduled[0].at + ctx.scheduled[0].buffer.duration);
+  assert.equal(p.running, false);
+  p.reset();
+});
+
+test("language reset aborts queued synthesis and stops old scheduled audio", async t => {
+  let resolveOld, oldSignal, stopped = 0;
+  const calls = [], events = [];
+  t.mock.method(globalThis, "fetch", async (url, {body, signal}) => {
+    calls.push(JSON.parse(body).text);
+    if (calls.length === 1) {
+      oldSignal = signal;
+      await new Promise(resolve => {resolveOld = resolve});
+    }
+    return pcmResponse([[1, 2, 3, 4]]);
+  });
+  const p = new SpeechPlayer(e => events.push(e));
+  p.context = {};
+  p.schedule = () => 0;
+  p.nodes.add({stop(){ stopped++; }});
+  p.enqueue({text:"one", language:"en"});
+  p.enqueue({text:"two", language:"en"});
+  p.reset();
+  assert(oldSignal.aborted);
+  assert.equal(stopped, 1);
+  p.enqueue({text:"三", language:"ja"});
+  resolveOld();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ["one", "三"]);
+  assert.deepEqual(events.filter(e => e.phase === "first").map(e => e.text), ["三"]);
+  assert.equal(p.running, false);
+});
+
+test("buffered audio frees the synthesis slot and drains in order as the audio clock advances", async t => {
+  const events = [], order = [], calls = [];
+  const p = new SpeechPlayer(e => events.push(e));
+  p.context = {currentTime:0};
+  p.schedule = block => {
+    order.push(block.source);
+    const lead = p.lead;
+    p.until = p.context.currentTime + lead + block.frames / block.rate;
+    return lead * 1000;
+  };
+  t.mock.method(globalThis, "fetch", async (url, {body}) => {
+    calls.push(JSON.parse(body).text);
+    return pcmResponse([new Uint8Array(48000 * 4).fill(8)]);
+  });
+  for (const start of [0, 1, 2]) p.enqueue({language:"en", text:String(start), start});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ["0", "1"]);
+  assert.ok(order.every(i => i === 0));
+  for (let i = 0; i < 40 && p.running; i++) {
+    p.context.currentTime += 0.1;
+    p.pump();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(p.running, false);
+  assert.deepEqual([...new Set(order)], [0, 1, 2]);
+  assert.deepEqual(order, [...order].sort());
+  assert.deepEqual(events.filter(e => e.phase === "drained").map(e => e.text), ["0", "1", "2"]);
+  p.reset();
+});
+
+test("a short question waits for synthesis headroom while the leader is playing", async () => {
+  const requests = [];
+  const p = new SpeechPlayer();
+  p.context = {currentTime:0};
+  p.parallel = 2;
+  p.synthesize = job => requests.push(job.span.start);
+  p.enqueue({text:"This is the long sentence.", language:"en", start:0});
+  const head = p.queue[0];
+  head.scheduled = true;
+  p.until = 0.15;
+  p.enqueue({text:"Why?", language:"en", start:25});
+  assert.deepEqual(requests, [0]);
+  head.ready = 0.4;
+  p.pump();
+  p.pump();
+  assert.deepEqual(requests, [0,25]);
+  p.reset();
+});
+
+test("prefetch admits one future sentence and plays responses in source order", async t => {
+  const requests = [], playback = [], events = [];
+  let release;
+  t.mock.method(globalThis, "fetch", async (url, {body}) => {
+    const n = Number(JSON.parse(body).text);
+    requests.push(n);
+    if (n === 1) await new Promise(resolve => {release = resolve});
+    return pcmResponse([[n, 0, n, 0]]);
+  });
+  const p = new SpeechPlayer(e => events.push(e));
+  p.context = {};
+  p.parallel = 2;
+  p.schedule = ({data}) => playback.push(data.getInt16(0, true));
+  for (const text of ["1", "2", "3"]) p.enqueue({text, language:"en"});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests, [1, 2]);
+  assert.deepEqual(playback, []);
+  assert.equal(events.find(e => e.phase === "first").text, "2");
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(playback, [1, 2, 3]);
+  assert.deepEqual(events.filter(e => e.phase === "scheduled").map(e => e.text), ["1", "2", "3"]);
+  assert.equal(p.running, false);
 });

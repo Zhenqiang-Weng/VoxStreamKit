@@ -1,13 +1,347 @@
+import json
 from dataclasses import replace
 
 import numpy as np
+import pytest
 
 from benchmarks.compare import accuracy, occurrences, summarize
 from benchmarks.prepare_bilibili import manuscript
+from benchmarks.prepare_tts_questions import RATE, SCRIPT, assemble
 from benchmarks.score_manuscript import spoken
 from benchmarks.score_pauses import pauses
+from benchmarks.score_tts import (
+    busy_seconds,
+    coverage,
+    overlaps_mt,
+    playback,
+    question_handoffs,
+    queue_stats,
+    score,
+    stats,
+    switch_delays,
+    validate_rounds,
+)
+from benchmarks.score_tts_questions import body_timings, question_rows
+from benchmarks.score_tts_series import audio_clock, handovers, pooled_scores
 from voxstreamkit.rescore import Revision
 from voxstreamkit.stream import Event, Stats
+
+
+def test_question_replay_spreads_whole_pairs_between_language_switches():
+    groups = [
+        [(text, b"\x10\x01" * 100) for text in block.splitlines()]
+        for block in SCRIPT.read_text().strip().split("\n\n")
+    ]
+    data, entries = assemble(groups)
+    assert len(data) == 180 * RATE * 2
+    assert len(entries) == 24
+    assert [row["start_ms"] for row in entries[::8]] == [250, 60250, 120250]
+    assert [row["end_ms"] for row in entries[7::8]] == [57000, 117000, 177000]
+    for row in entries:
+        statement, question = row["text"].split("。")
+        assert len(statement) >= 18 and question.endswith("？")
+        offset = round(row["start_ms"] * RATE / 1000) * 2
+        assert data[offset : offset + 200] == b"\x10\x01" * 100
+
+
+def test_script_questions_keep_merged_interrupted_and_unobserved_cases_distinct():
+    phrases = ["甲，", "谁？", "乙，哪？", "丙。", "何时？", "丁。", "哪儿？"]
+    manifest = [
+        dict(id=i, text=s)
+        for i, s in enumerate(["甲。谁？", "乙。哪？", "丙。何时？", "丁。哪儿？"])
+    ]
+    commits, speech = [], []
+    start = 0
+    for text in phrases:
+        end = start + len(text)
+        commits.append(dict(start=start, end=end, text=text))
+        speech.append(
+            dict(
+                source_start=start,
+                source_end=end,
+                confirmed_to_play_ms=100,
+                started_playback=1,
+                played_fully=1,
+            )
+        )
+        start = end
+    speech[1]["played_fully"] = 0
+    speech[-3]["started_playback"] = 0
+    speech[-1]["confirmed_to_play_ms"] = ""
+    run = dict(final="".join(phrases), commits=commits)
+    rows = list(question_rows(manifest, run, speech))
+    assert [r["status"] for r in rows] == [
+        "interrupted",
+        "not_separate",
+        "not_started",
+        "no_round_timestamp",
+    ]
+    assert [r["confirmed_to_play_ms"] for r in rows] == [100, "", "", ""]
+    with pytest.raises(ValueError, match="differs"):
+        list(question_rows(manifest, run | {"final": "原文变了"}, speech))
+
+
+def test_body_timing_ignores_late_punctuation_not_unconfirmed_or_cancelled_text():
+    run = dict(
+        start=1000,
+        final="🎤好。谁？",
+        rounds=[
+            dict(at=1090, stable="🎤错"),
+            dict(at=1120, stable="🎤好"),
+            dict(at=1190, stable="🎤好。"),
+        ],
+    )
+    row = dict(source_start=0, source_end=4, started_playback="1", commit_ms="200", play_ms="40")
+    first, moved, unknown, stopped = body_timings(
+        run,
+        [
+            row,
+            row | dict(source_end=3),
+            row | dict(source_start=4, source_end=6),
+            row | dict(started_playback="0"),
+        ],
+    )
+    assert first["body_end"] == moved["body_end"] == 3
+    assert first["body_to_play_ms"] == moved["body_to_play_ms"] == 120
+    assert unknown["body_to_play_ms"] == stopped["body_to_play_ms"] == ""
+
+
+def test_question_wait_is_split_at_the_end_of_the_previous_audio():
+    source = "🟩" + "字" * 16 + "。为什么？"
+    leader = dict(
+        source_start=0, source_end=19, language="ja", scheduled_end_ms=4400, played_fully=1
+    )
+    question = dict(
+        source_start=19,
+        source_end=23,
+        language="ja",
+        commit_ms=2400,
+        play_ms=2050,
+        confirmed_to_play_ms=2250,
+    )
+    (result,) = question_handoffs(source, [leader, question])
+    assert result["previous_audio_remaining_ms"] == 2200
+    assert result["extra_wait_ms"] == 50
+    (early,) = question_handoffs(
+        source, [leader | {"source_end": 18}, question | {"source_start": 18}]
+    )
+    assert early == result | {"source_start": 18}
+    assert not question_handoffs(source, [leader, question | {"language": "en"}])
+    assert not question_handoffs(source, [leader | {"played_fully": 0}, question])
+
+
+def test_speech_rtf_counts_prefetch_once_and_excludes_idle():
+    rows = [
+        {"request_ms": 600, "elapsed_ms": 600},
+        {"request_ms": 100, "elapsed_ms": 700},
+        {"request_ms": 230, "elapsed_ms": 150},
+        {"request_ms": 1800, "elapsed_ms": 300},
+    ]
+    assert busy_seconds(rows) == 1.4
+
+
+def test_prefetch_preserves_transport_and_confirmed_playback_timings(tmp_path):
+    span = {"start": 0, "end": 2, "language": "en", "committed": 410}
+    block = {"frames": 800, "channels": 1, "rate": 10000, "at": 410, "lead": 20, "warm": True}
+    run = {
+        "start": 100,
+        "epoch": 0,
+        "onset": 120,
+        "firstWord": 200,
+        "rounds": [{"end": 200, "due": 300, "at": 360, "compute": 55, "stable": "好。"}],
+        "final": "好。",
+        "done": True,
+        "errors": [],
+        "packets": 10,
+        "preparations": [span],
+        "commits": [span],
+        "blocks": [block],
+        "switches": [],
+        "mt": [],
+        "mem": [{"t": 150, "rss": 1024}],
+        "speech": [
+            span | {"phase": phase, "at": 410} | data
+            for phase, data in [
+                ("queued", {}),
+                ("start", {"receivedAt": 190}),
+                ("first", {"receivedAt": 280}),
+                ("end", {"receivedAt": 340, "seconds": 0.08}),
+                ("scheduled", {"lead": 20}),
+            ]
+        ],
+    }
+    (tmp_path / "run.json").write_text(json.dumps(run))
+    (tmp_path / "server.log").write_text("")
+    (tmp_path / "speech.pcm").write_bytes(np.full(800, 8000, dtype="<i2").tobytes())
+    _, summary = score(tmp_path)
+    tts = summary["tts"]
+    assert tts["preparations_adopted"] == tts["warm_starts"] == 1
+    assert tts["request_first_ms"]["p50"] == 90
+    assert tts["pcm_ready_before_commit_ms"]["p50"] == 130
+    assert tts["first_ms"]["p50"] == tts["admission_ms"]["p50"] == 0
+    assert tts["play_ms"]["p50"] == 20
+    assert tts["confirmed_to_play_ms"]["p95_nearest_rank"] == 70
+    assert tts["confirmed_starts_over_2s"] == 0
+
+
+def test_translation_overlap_handles_aborted_nested_and_abutting_requests():
+    requests = [{"at": 13, "end": 17}, {"at": 10, "end": 40}, {"at": 50, "end": 55}]
+    rounds = [{"due": t, "at": t + 10} for t in [0, 10, 20, 40, 50, 60]]
+    assert list(overlaps_mt(rounds, requests)) == [0, 1, 1, 0, 1, 0]
+
+
+def test_backlog_includes_unrequested_commits_and_stops_at_switch():
+    rows = [
+        {"commit_ms": 50, "wait_until_ms": 650, "request_ms": 500},
+        {"commit_ms": 300, "wait_until_ms": 600},
+    ]
+    samples = queue_stats(rows, 800)
+    assert [s["waiting"] for s in samples] == [0, 1, 2, 1, 0]
+    assert [s["oldest_wait_ms"] for s in samples] == [0, 150, 350, 550, 0]
+
+
+def test_small_replays_show_the_deadline_at_the_nearest_rank_as_well_as_interpolation():
+    sample = stats([1500] * 55 + [2500, 2700, 3200])
+    assert sample["p95"] == 1650
+    assert sample["p95_nearest_rank"] == 2500
+    assert stats([]) == {}
+
+
+def test_speech_coverage_counts_missing_and_repeated_javascript_offsets():
+    run = {"final": "甲😀乙", "commits": [{"start": 0, "end": 3}, {"start": 1, "end": 3}]}
+    assert coverage(run) == {"source_units": 4, "uncommitted_units": 1, "repeated_units": 2}
+
+
+def test_switch_first_packet_must_belong_to_this_generation():
+    run = {
+        "switches": [{"at": 100, "target": "ja"}, {"at": 200, "target": "en"}],
+        "speech": [
+            dict(phase="first", language="ja", committed=80, at=120),
+            dict(phase="first", language="ja", committed=130, at=201),
+            dict(phase="first", language="en", committed=220, at=250),
+        ],
+    }
+    assert switch_delays(run) == [
+        {"target": "ja", "first_ms": None},
+        {"target": "en", "first_ms": 50},
+    ]
+
+
+def test_speech_timeline_flushes_scheduled_audio_on_language_change(tmp_path):
+    block = {"frames": 800, "channels": 2, "rate": 10000}
+    (tmp_path / "speech.pcm").write_bytes(np.full(4800, 8000, dtype="<i2").tobytes())
+    result = playback(
+        tmp_path,
+        {
+            "start": 500,
+            "switches": [{"at": 600}],
+            "blocks": [
+                block | {"at": 530, "lead": 20},
+                block | {"at": 550, "lead": 80},
+                block | {"at": 650, "lead": 20},
+            ],
+            "rounds": [{"end": 200}],
+        },
+    )
+    assert result["first_non_silent_ms"] == 50
+    assert result["flushed_pcm_s"] == 0.11
+    assert result["tail_ms"] == 50.0
+
+
+def test_switch_retains_only_the_live_sentence_until_its_actual_end(tmp_path):
+    block = dict(frames=800, channels=1, rate=10000)
+    (tmp_path / "speech.pcm").write_bytes(np.full(3200, 9000, dtype="<i2").tobytes())
+    result = playback(
+        tmp_path,
+        {
+            "start": 500,
+            "switches": [{"at": 600, "keep": 0}],
+            "blocks": [
+                block | dict(source=0, at=520, lead=30),
+                block | dict(source=0, at=540, lead=90),
+                block | dict(source=3, at=560, lead=150),
+                block | dict(source=3, at=640, lead=70),
+            ],
+            "rounds": [{"end": 200}],
+        },
+    )
+    assert result["flushed_pcm_s"] == 0.08
+    assert result["opening_gaps_ms"]["n"] == 0
+    assert result["tail_ms"] == 90
+
+
+def test_audio_clock_does_not_charge_callback_delay_or_sentence_breaks_as_gaps():
+    def block(start, end, callback):
+        return dict(source=start, audioEnd=end, frames=800, rate=10000, endedClock=callback)
+
+    values = audio_clock(
+        [
+            block(0, 1.0, 1.5),
+            block(0, 1.08, 1.51),
+            block(0, 1.42, 1.43),
+            block(1, 2.5, 2.51),
+            block(1, 2.58, 2.54),
+        ]
+    )
+    assert values["largest_gap_ms"] == 260
+    assert values["gaps"] == values["opening_gaps"] == values["early_ended"] == 1
+    assert values["missing_ended"] == 0
+    assert values["scheduled_overlaps"] == 0
+    overlap = audio_clock([block(0, 1.0, 1.0), block(3, 1.07, 1.07)])
+    assert overlap["scheduled_overlaps"] == 1
+
+
+def test_switch_reports_both_the_remaining_audio_and_the_new_confirmed_wait():
+    run = {"start": 500, "switches": [{"at": 1500, "end": 1000, "keep": 0, "target": "en"}]}
+    old = dict(
+        language="ja", source_start=0, commit_ms=700, scheduled_end_ms=1700, played_fully="1"
+    )
+    new = dict(
+        language="en",
+        source_start=5,
+        commit_ms=1200,
+        play_ms=500,
+        started_playback="1",
+        confirmed_to_play_ms=600,
+    )
+    (event,) = handovers(run, [old, new])
+    assert event["remaining_ms"] == event["new_start_ms"] == 700
+    assert event["new_confirmed_to_play_ms"] == 600
+    assert event["retained_complete"] == 1
+
+
+def test_series_pools_samples_without_averaging_percentiles_or_imputing_missing_times(tmp_path):
+    folders = [tmp_path / "switch-1", tmp_path / "en-1"]
+    for folder, times in zip(folders, [[100] * 19, [2100]], strict=True):
+        folder.mkdir()
+        (folder / "body_timings.csv").write_text(
+            "confirmed_to_play_ms,body_to_play_ms\n"
+            + "".join(f"{v},{v + 50}\n" for v in times)
+            + ",\n"
+        )
+        (folder / "original_questions.csv").write_text("confirmed_to_play_ms\n1200\n")
+        (folder / "rounds.csv").write_text("return_ms\n200\n201\n")
+    scores = pooled_scores(folders)
+    assert scores["confirmed_to_play_ms"]["n"] == 20
+    assert scores["confirmed_to_play_ms"]["p95_nearest_rank"] == 100
+    assert scores["body_to_play_ms"]["p95_nearest_rank"] == 150
+    assert scores["over_2s"] == 1
+    assert scores["asr_return_ms"]["n"] == 4
+    assert scores["over_200_ms"] == 2
+
+
+def test_tts_finish_can_promote_a_preview_at_the_same_audio_offset():
+    last = dict(final=True, stable="最后一句", preview="")
+    run = dict(packets=20, final="最后一句", rounds=[{}, {}, last])
+    rows = [dict(end_ms=t, phase="preview") for t in (200, 400, 400)]
+    validate_rounds(run, rows)
+    assert [r["phase"] for r in rows] == ["preview", "preview", "final"]
+    last["final"] = False
+    with pytest.raises(AssertionError):
+        validate_rounds(run, rows)
+    last["final"] = True
+    with pytest.raises(AssertionError):
+        validate_rounds(run, [rows[0], rows[0], rows[2]])
 
 
 def test_unlabeled_audio_has_no_cer_and_no_reference_terms():

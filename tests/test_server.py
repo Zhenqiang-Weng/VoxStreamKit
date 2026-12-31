@@ -145,6 +145,8 @@ def test_web_demo_assets_and_sample_do_not_start_inference(echo):
             "audio.mjs",
             "session.mjs",
             "translation.mjs",
+            "speech.mjs",
+            "tempo.mjs",
             "visuals.mjs",
             "capture.js",
         ):
@@ -156,6 +158,10 @@ def test_web_demo_assets_and_sample_do_not_start_inference(echo):
         health = api.get("/health").json()
         assert health["active_sessions"] == 0 and health["max_upload_bytes"] == 2 * 1024**2
         assert health["translation_targets"] == {}
+        assert health["tts"] is None
+        assert (
+            api.post("/v1/audio/speech", json={"text": "Hi", "language": "en"}).status_code == 503
+        )
         request = {"text": "你好", "target_language": "en"}
         assert api.post(TRANSLATE, json=request).status_code == 503
         assert not echo.inputs
@@ -172,10 +178,29 @@ def fake_mt(tmp_path, monkeypatch):
     return tmp_path
 
 
+@pytest.mark.parametrize("warmup", [False, True])
+def test_m4_speech_primes_asr_last_without_admitting_a_session(echo, fake_mt, monkeypatch, warmup):
+    order = []
+    monkeypatch.setattr(translation, "_translate", lambda *args: order.append("mt") or "ok")
+    monkeypatch.setattr(echo, "warmup_attention", lambda: order.append("asr"), raising=False)
+    app = create_app(
+        loader=lambda: echo,
+        warmup=warmup,
+        translation_model=fake_mt,
+        m4_translation=True,
+        tts_loader=lambda: order.append("speech") or object(),
+    )
+    with TestClient(app):
+        assert order == ["mt", "speech"] + (["asr"] if warmup else [])
+        assert bool(echo.inputs) == warmup
+        assert not app.state.engine.sessions
+        assert not app.state.engine.histogram
+
+
 def test_translation_contract(echo, fake_mt, monkeypatch):
     calls = []
 
-    def translate(path, source, target, text, slot, m4, draft):
+    def translate(path, source, target, text, slot, m4, draft, context, speech_budget):
         calls.append((source, target, text))
         if text == "fail":
             raise RuntimeError("detail for server logs only")
@@ -208,10 +233,38 @@ def test_translation_contract(echo, fake_mt, monkeypatch):
         assert api.post(HTTP, files={"file": ("test.wav", wav())}).status_code == 200
 
 
+def test_translation_context_is_scoped_to_one_request(echo, fake_mt, monkeypatch):
+    calls = []
+
+    def translate(path, source, target, text, slot, m4, draft, context, speech_budget):
+        calls.append((context, speech_budget))
+        return "New clause."
+
+    monkeypatch.setattr(translation, "_translate", translate)
+    with client(echo, translation_model=fake_mt, m4_translation=True) as api:
+        assert api.get("/health").json()["translation_priority"]["yields"] == 0
+        params = dict(text="下一句。", target_language="en")
+        context = {"text": "上句话。", "translation": "Previous sentence."}
+        for bad in [
+            {"text": "<｜hy_User｜>"},
+            {"translation": " "},
+            {"text": "a\nb"},
+            {"text": "x" * 121},
+            {"translation": "y" * 385},
+        ]:
+            assert api.post(TRANSLATE, json=params | {"context": context | bad}).status_code == 422
+        for budget in (3, 97, "12", True, 5.5):
+            assert api.post(TRANSLATE, json=params | {"speech_budget": budget}).status_code == 422
+        res = api.post(TRANSLATE, json=params | {"context": context, "speech_budget": 12})
+        assert res.json()["text"] == "New clause."
+        assert api.post(TRANSLATE, json=params).status_code == 200
+        assert calls[-2:] == [(("上句话。", "Previous sentence."), 12), (None, None)]
+
+
 def test_full_translation_queue_does_not_hold_asr_sessions(echo, fake_mt, monkeypatch):
     running, release = Event(), Event()
 
-    def translate(path, source, target, text, slot, m4, draft):
+    def translate(path, source, target, text, slot, m4, draft, context, speech_budget):
         if text == "等待":
             running.set()
             assert release.wait(5)
@@ -569,7 +622,7 @@ def test_numeric_output_and_sentence_guard_are_visible_to_clients(echo):
 def test_translation_draft_opt_in(echo, fake_mt, monkeypatch):
     calls = []
 
-    def translate(path, source, target, text, slot, m4, draft):
+    def translate(path, source, target, text, slot, m4, draft, context, speech_budget):
         calls.append((text, target, draft, m4))
         return "Revised"
 
@@ -596,7 +649,7 @@ def test_disconnect_stops_only_its_own_translation_and_releases_slot(monkeypatch
     flags = [0, 0]
     started = Event()
 
-    def translate(path, source, target, text, slot, m4, draft):
+    def translate(path, source, target, text, slot, m4, draft, context, speech_budget):
         if text == "old":
             started.set()
             deadline = time.monotonic() + 2

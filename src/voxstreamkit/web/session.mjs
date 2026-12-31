@@ -2,6 +2,25 @@
 export const RATE = 16000;
 export const PACKET = RATE / 50;
 
+// ASR "done" only closes the input. A pending translation can enqueue speech
+// after the player goes idle, and a target change can start more translation.
+export async function waitForOutput({signal, state}, translation, speech) {
+  while (!signal.aborted) {
+    const pending = translation.busy ? translation : speech.busy ? speech : null;
+    if (!pending) return;
+    state(pending === translation ? "正在完成翻译" : "正在播完译文");
+    await new Promise(resolve => {
+      const wake = () => {
+        pending.onIdle = null;
+        signal.removeEventListener("abort", wake);
+        resolve();
+      };
+      pending.onIdle = wake;
+      signal.addEventListener("abort", wake, {once:true});
+    });
+  }
+}
+
 export class Results {
   constructor(mode, threshold = -48) {
     this.mode = mode;

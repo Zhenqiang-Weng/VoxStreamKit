@@ -1,16 +1,16 @@
 # VoxStreamKit
 
-**专为 Apple M4 设计的本地实时语音工具包。** 用麦克风、音频文件或 WebSocket 输入语音，网页并排显示原文和译文。识别每 **200 ms** 更新预览，每 **1 秒** 确认一次。切换目标语言时先翻译最新句，再补齐历史字幕。
+**专为 Apple M4 设计的本地实时语音工具包。** 用麦克风、音频文件或 WebSocket 输入语音，网页并排显示原文和译文。识别每 **200 ms** 更新预览，每 **1 秒** 确认一次。M4 翻译优先为实时识别让出计算时间，并参考上一句定稿。切换目标语言时先翻译最新句，再补齐历史字幕。
 
-M4 上可以启用 Metal 算子和量化权重。语音识别也支持 PyTorch，可在 CPU、MPS 和 CUDA 上运行。当前提供语音识别和文本翻译，语音合成（TTS）在规划中。
+M4 上可以启用 Metal 算子和量化权重。语音识别也支持 PyTorch，可在 CPU、MPS 和 CUDA 上运行。可选的[语音合成](API.md#流式朗读译文)用 CPU 逐帧生成译文语音，识别与翻译继续使用 MLX。
 
-VoxStreamKit provides local streaming speech recognition and live translation on Apple M4. The ASR backend also runs on CPU, MPS and CUDA through PyTorch.
+VoxStreamKit provides local streaming speech recognition, translation and optional spoken translations on Apple M4. The ASR backend also runs on CPU, MPS and CUDA through PyTorch.
 
-[下载有声演示 · MP4 · 2 分 51 秒](https://github.com/Zhenqiang-Weng/VoxStreamKit/releases/download/v0.1.0/qwen-asr-streamkit-m4-zh.mp4) · [使用指南](GUIDE.md) · [延迟和字错率](benchmarks/PREVIEW200.md) · [缓存实验](benchmarks/README.md)
+[语言切换演示 · 20 秒](https://github.com/Zhenqiang-Weng/VoxStreamKit/releases/download/v0.8.0/voxstreamkit-v0.8.0-language-switch.mp4) · [完整同传演示 · 3 分 09 秒](https://github.com/Zhenqiang-Weng/VoxStreamKit/releases/download/v0.8.0/voxstreamkit-v0.8.0-live-interpretation.mp4) · [使用指南](GUIDE.md) · [API](API.md) · [M4 同传实测](benchmarks/TTS.md)
 
-[![M4 原速实测，白色为已确认文字，绿色为预览，蓝色为换窗保留的音频](examples/preview.gif)](https://github.com/Zhenqiang-Weng/VoxStreamKit/releases/download/v0.1.0/qwen-asr-streamkit-m4-zh.mp4)
+[![点击下载完整同传视频。上方为原文和浅绿色预览，下方为正在播放的译文，右侧为实测耗时。](examples/interpretation-preview.png)](https://github.com/Zhenqiang-Weng/VoxStreamKit/releases/download/v0.8.0/voxstreamkit-v0.8.0-live-interpretation.mp4)
 
-动图和视频来自同一次原速回放，字幕按实测返回时间更新。白色是已确认文字，绿色是可修改预览。第 24 秒首次换窗，蓝色波形是保留的 8 秒音频。音频选自 [Google FLEURS 普通话测试集](MEDIA.md)，使用 CC BY 4.0 许可。
+**v0.8.0** 支持边翻译边朗读。短片从完整的中文问答开始，第 8 秒切换目标语言。正在播放的日语会先读完，下一句接着用英语朗读。完整版包含 24 组问答，原声输入结束后，网页等到最后一句译文播完才显示完成。公开版的中文旁白按同一份文稿重新合成，画面、译音和计时保留原实测记录。[音轨与素材说明](MEDIA.md#同传演示)
 
 ## 快速试跑
 
@@ -53,6 +53,8 @@ PyTorch 用户将 `--backend mlx --mlx-bits 8` 换成 `--backend torch --device 
 用下方命令启动服务后，打开 [VoxStreamKit 网页演示](http://127.0.0.1:8000/)。点「播放示例」可直接体验随附的普通话样本，也可以使用麦克风或拖入音频文件。深色文字已确认，紫色文字会继续修订。点击「逐轮明细」查看实际耗时并导出 CSV。[网页使用和计时口径](API.md#网页演示)
 
 从 v0.7.0 起，在 Apple Silicon 上可用 `--translation-model` 启用[本地双语字幕](API.md#本地双语字幕)。网页并排显示原文和译文，录音中也能切换目标语言。切换时最新句优先，回到用过的语言会复用本次会话里已译完的句子。翻译需要独立权重。M4 用户可加 `--m4-translation` 加速暂译。[查看三分钟语言切换实测](benchmarks/TRANSLATION.md)
+
+要听译文，请安装 `tts` 扩展并指定 `--tts-model`，打开网页译文栏的扬声器。网页按已确认的分句提交译文，从 `POST /v1/audio/speech` 接收流式 PCM。播放器根据待播时长给出译文长度目标，优先精简赘词。启用 M4 翻译时，网页可提前准备短问句前的长句音频，原文确认并核对通过后才按序播放。切换目标语言会读完正在播放的分句，后续分句改用新语言，历史补译只更新文字。关闭朗读可立即停止。[配置与调用](API.md#流式朗读译文) · [连续回放实测](benchmarks/TTS.md)
 
 麦克风或实时 PCM 用 WebSocket 边发送边接收字幕。已有 WAV 文件可用 HTTP 上传，设置 `stream=true` 后会逐轮返回 SSE 事件。模型常驻服务端，多个连接共享动态批处理，每路单独维护音频、已确认文字和 KV 缓存。
 
@@ -121,7 +123,13 @@ for event in stream.finish():
 
 ## M4 实测
 
-演示和下表均使用 Qwen3-ASR-0.6B-hf。MLX 加载时将文本解码器量化为 INT8，音频编码器保持 FP16。在 16 GB 内存的 M4 上单路运行，用 4 秒编码窗口，保留最近 24 秒上下文，每次重叠 8 秒。结果来自预热后的原速回放，未计入麦克风或界面耗时。
+在 16 GB 内存的 M4 上连续回放同一批 24 组普通话合成问答，固定英语和英日英切换各做 3 次。300 段译音全部播完，294 段有独立的原文确认时间，其中 291 段在 2 秒内起播。合并最近秩 P95 为 **1.531 秒**。识别每轮返回 P95 为 **88.3 ms**，超过 200 ms 的有 3/5,400 轮。起播计到 Web Audio 首帧，未计扬声器硬件延迟。[逐次数据和慢例](benchmarks/TTS.md#长开场限速后的结果)
+
+### 语音识别
+
+[FLEURS 普通话识别演示 · 2 分 51 秒](https://github.com/Zhenqiang-Weng/VoxStreamKit/releases/download/v0.1.0/qwen-asr-streamkit-m4-zh.mp4) · [换窗动图](examples/preview.gif) · [延迟和字错率](benchmarks/PREVIEW200.md) · [缓存实验](benchmarks/README.md)
+
+识别演示和下表均使用 Qwen3-ASR-0.6B-hf。MLX 加载时将文本解码器量化为 INT8，音频编码器保持 FP16。在 16 GB 内存的 M4 上单路运行，用 4 秒编码窗口，保留最近 24 秒上下文，每次重叠 8 秒。结果来自预热后的原速回放，未计入麦克风或界面耗时。
 
 | 测量项 | 200 ms 预览，1000 ms 确认 |
 | --- | ---: |

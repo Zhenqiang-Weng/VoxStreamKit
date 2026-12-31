@@ -107,6 +107,9 @@
         <svg class="accent"><use href="#i-translate"/></svg><h2>实时译文</h2>
         <span id="targetName"></span>
         <div class="tools">
+          <button id="speak" aria-pressed="false" title="朗读新定稿的译文" aria-label="朗读新定稿的译文" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-5v16l-5-5H3zM16 8c2 2 2 6 0 8m3-11c4 4 4 10 0 14"/></svg>
+          </button>
           <button id="copyTranslation" title="复制译文" aria-label="复制译文" disabled><svg><use href="#i-copy"/></svg></button>
           <button id="downloadTranslation" title="下载译文" aria-label="下载译文" disabled><svg><use href="#i-down"/></svg></button>
         </div>
@@ -125,6 +128,7 @@
         <span class="key" id="translationStatus" role="status"></span>
         <span id="historyPending" hidden></span>
         <button class="link" id="retryTranslation" hidden>重试</button>
+        <span id="speechTime" title="从译文定稿到收到第一段语音" hidden></span>
         <span id="translationTime" title="从发出本次翻译请求到浏览器收到译文"></span>
       </div>
     </section>
