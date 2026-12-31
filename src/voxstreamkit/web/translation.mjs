@@ -1,5 +1,8 @@
 const dangling = /(?:因为|所以|如果|但是|或者|比如说?|例如|就是说|叫做|需要|一个|一些|比较|跟着)[啊呢呃]?[，,]$/u;
 const followingQuestion = /^[，,。]([\p{Script=Han}]{2,12})[？?]/u;
+// A confirmed time setting can stand on its own before a long conditional.
+const timeSetting = /^(?:(?:就在|早在|在|当|每当|自从|直到)[^，。？！]{2,16}(?:时|之前|之后|期间|时候|以来|[天周月年]前)|(?:就在|早在)?前几(?:天|周|年|个月))[，,]$/u;
+const boundary = /^([，,。])([\p{Script=Han}]{2})/u;
 
 // Seal complete sentences once. Only the unfinished suffix changes between confirmations.
 // Count Unicode code points so the server's 120-character limit also holds for emoji.
@@ -14,7 +17,8 @@ export function nextSpan(text, spoken = false, first = false) {
     if (spoken && /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(char)) cjk++;
     const pause = /[，；;：]/u.test(char) || (char === "," && !/\d/u.test(previous));
     // Keep a dangling connective or verb with its complement when possible.
-    const phrase = spoken && pause && (cjk >= (first ? 6 : 10) || count >= (first ? 22 : 38)) &&
+    const phrase = spoken && pause && (cjk >= (first ? 6 : 10) || count >= (first ? 22 : 38) ||
+      (cjk >= 5 && timeSetting.test(span))) &&
       !dangling.test(span);
     if (/[。！？!?\n]/u.test(char) ||
         (char === "." && (!text[span.length] || /\s/u.test(text[span.length]))) ||
@@ -87,6 +91,8 @@ export class LiveTranslation {
     } else this.onReset?.();
     this.cancel();
     this.historyAfter = performance.now() + 1400;
+    this.progress = [];
+    this.pace = 0;
     this.target = target;
     this.preview = "";
     this.elapsed = null;
@@ -185,6 +191,34 @@ export class LiveTranslation {
     return true;
   }
 
+  // Preview is boundary evidence only. Never append its words to the
+  // irreversible source range. Require the same punctuation AND the same
+  // following words twice, even when the confirmed prefix grew in between.
+  sealThought(previous) {
+    const item = this.spans.at(-1);
+    if (!this.spoken || !this.useDrafts || !this.planSpeech || this.final || !item ||
+        item.sealed || this.nextCommit !== this.spans.length - 1 ||
+        !previous.startsWith(this.source)) return false;
+    const match = boundary.exec(this.preview);
+    if (!match || !previous.slice(item.end).startsWith(match[0])) return false;
+    const body = item.span.slice(item.carry);
+    const count = body.match(/\p{Script=Han}/gu)?.length ?? 0;
+    // A short closing phrase may finish a long confirmed clause. Only a
+    // full stop and an existing left boundary allow this smaller minimum.
+    const leader = this.spans.at(-2);
+    const closing = match[1] === "。" && leader?.sealed && /[，,]$/u.test(leader.span) &&
+      leader.span.length + body.length >= 18;
+    if (count < (closing ? 5 : 10) || dangling.test(body + "，") ||
+        /(?:的|和|与|以及|在|为|对于|例如|关于|包括|由于|如果|只要|无论|虽然|一旦|不仅|第|百分之|[0-9])$/u.test(body)) return false;
+    if (match[1] !== "。" && (count < 12 && !/[了过完]$/u.test(body) ||
+        /(?:如果|即使|虽然|只要|一旦|无论|即便)/u.test(body))) return false;
+    if (this.backfilling || this.translating === item) this.cancel();
+    item.handoff = match[1];
+    item.sealed = true;
+    item.replies.delete(this.target);
+    return true;
+  }
+
   clearForecast(adopt = false) {
     if (!adopt) this.forecast?.controller.abort();
     this.forecast = null;
@@ -198,7 +232,7 @@ export class LiveTranslation {
     const after = (this.source + this.preview).slice(end);
     const nextReady = /[？！?!]/u.test(after) || this.source.length > end &&
       nextSpan(this.source.slice(end), true).sealed;
-    return this.planSpeech(source, this.target, nextReady);
+    return this.planSpeech(source, this.target, nextReady, this.pace);
   }
 
   // Use idle translation time for one long clause seen in two consecutive
@@ -208,7 +242,8 @@ export class LiveTranslation {
     const last = this.candidate;
     if (pending) {
       const {item, span} = pending;
-      if (!this.spoken || !(item.sealed || this.final ? span === item.span + (item.handoff ?? "") : span.startsWith(item.span))) {
+      const body = item.span.slice(item.carry);
+      if (!this.spoken || !(item.sealed || this.final ? span === body + (item.handoff ?? "") : span.startsWith(body))) {
         this.clearForecast();
       } else if (item.sealed || this.final || pending.question) return;
     }
@@ -219,8 +254,9 @@ export class LiveTranslation {
     // A comma immediately after a connective can disappear on confirmation.
     // Predict the continuous reading only in this private candidate. The
     // source and the later, exact verification keep every confirmed mark.
-    const join = dangling.test(item.span + preview[0]);
-    const extended = item.span + (join ? preview.slice(1) : preview);
+    const body = item.span.slice(item.carry);
+    const join = dangling.test(body + preview[0]);
+    const extended = body + (join ? preview.slice(1) : preview);
     const candidate = nextSpan(extended, true, item.start === 0);
     if (!candidate.sealed) return;
     let {span} = candidate;
@@ -236,14 +272,15 @@ export class LiveTranslation {
     const following = extended.slice(span.length, span.length + 2);
     this.candidate = {item, span, following};
     if (last?.item !== item || (!continued && last.span !== span)) return;
-    const suffix = span.slice(item.span.length);
+    const suffix = span.slice(body.length);
     const ending = /^(?:\p{P}|[啊嗯呃][，。！？])$/u.test(suffix);
     // Agreement on the first characters *after* a pause helps distinguish
     // a real boundary from the recognizer's tentative terminal punctuation.
     const sameTurn = following.length === 2 && following === last.following && last.span === span;
-    if (Array.from(span).length < (ending ? 12 : 18) ||
-        item.span.length < (sameTurn ? 9 : 10) ||
-        suffix.length > item.span.length + Number(sameTurn)) return;
+    const flow = this.pace >= 3 && sameTurn;
+    if (Array.from(span).length < (flow ? 10 : ending ? 12 : 18) ||
+        body.length < (flow ? 6 : sameTurn ? 9 : 10) ||
+        suffix.length > body.length + Number(sameTurn)) return;
     // A stable, longer ending can supersede a premature full stop. Compute
     // a compact alternative but require a question before using that budget.
     // A tentative stop often becomes a comma just before the question
@@ -252,7 +289,7 @@ export class LiveTranslation {
     const continuing = continued && following.length === 2 && suffix.length <= 4;
     const anticipateQuestion = !question && !!this.planSpeech && span.length >= 20 &&
       ((/[。.]$/u.test(span) && suffix.length > 4) || continuing);
-    if (anticipateQuestion && item.span.length < 0.6 * span.length) return;
+    if (anticipateQuestion && body.length < 0.6 * span.length) return;
     let replacedStop = false;
     if (this.forecast) {
       if (question && pending.anticipateQuestion && pending.span === span) {
@@ -276,23 +313,23 @@ export class LiveTranslation {
     const controller = new AbortController();
     const context = this.contextFor(item);
     const source = spokenSource(span.trim());
-    const plan = anticipateQuestion ? this.planSpeech(source, this.target, true)
-      : this.plan(source, item.start + span.length);
+    const plan = anticipateQuestion ? this.planSpeech(source, this.target, true, this.pace)
+      : this.plan(source, item.start + item.carry + span.length);
     const task = {item, span, controller, context, source, plan, question, anticipateQuestion,
       continuing, replacedStop};
     this.forecast = task;
-    this.onForecast?.("start", item.start, item.start + span.length);
+    this.onForecast?.("start", item.start, item.start + item.carry + span.length);
     task.result = this.translateForecast(task);
   }
 
   prepareForecast(task) {
     const {text, item, span, plan, controller, question} = task;
     if (!text || this.forecast !== task || controller.signal.aborted || item.sealed || this.final) return;
-    const suffix = span.slice(item.span.length);
+    const suffix = span.slice(item.span.length - item.carry);
     const nearEnd = span.length >= 14 && /^\p{P}$/u.test(suffix);
     if (!question && ((task.anticipateQuestion && !task.continuing) ||
         (!nearEnd && span.length < 20) || suffix.length > 4)) return;
-    this.onPrepare?.({text, language:this.target, start:item.start, end:item.start+span.length, plan},
+    this.onPrepare?.({text, language:this.target, start:item.start, end:item.start+item.carry+span.length, plan},
       controller.signal, question);
   }
 
@@ -320,8 +357,16 @@ export class LiveTranslation {
     const changed = confirmed !== this.source || (final && !this.final);
     const previous = this.source + this.preview;
     this.preview = final ? "" : preview;
-    if (changed) this.setSource(confirmed, final);
-    const sealed = this.sealBeforeQuestion(previous);
+    if (changed) {
+      const now = performance.now();
+      this.progress.push({at:now, end:confirmed.length});
+      while (this.progress.length > 1 && this.progress[0].at < now - 4500) this.progress.shift();
+      const first = this.progress[0];
+      const chars = confirmed.slice(first.end).match(/\p{Script=Han}/gu)?.length ?? 0;
+      this.pace = now - first.at < 600 ? 0 : Math.min(10, 1000 * chars / (now - first.at));
+      this.setSource(confirmed, final);
+    }
+    const sealed = this.sealBeforeQuestion(previous) || this.sealThought(previous);
     this.anticipate(preview);
     if (!changed && !sealed) return;
     if (this.backfilling && (this.spans[this.nextCommit]?.sealed || final)) {
@@ -386,6 +431,7 @@ export class LiveTranslation {
         if (!reply || reply.end !== item.end || reply.speculative) break;
         if (/[\p{L}\p{N}]/u.test(reply.text)) {
           this.onCommit?.({text:reply.text, language:this.target, start:item.start, end:item.end,
+            ...(item.handoff && {handoff:item.handoff}),
             ...(reply.plan && {plan:reply.plan}), ...(reply.preparedEnd && {preparedEnd:reply.preparedEnd})});
         }
       }
@@ -454,7 +500,7 @@ export class LiveTranslation {
                 if (signal.aborted) return;
                 if (prepared) {
                   plan = task.plan;
-                  if (item.handoff) preparedEnd = item.start + task.span.length;
+                  if (item.handoff) preparedEnd = item.start + item.carry + task.span.length;
                   this.onForecast?.("hit", item.start, end);
                 }
               }

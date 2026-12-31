@@ -58,7 +58,7 @@ const speech = new SpeechPlayer(event => {
 translation.onCommit = span => speech.enqueue(span);
 translation.onPrepare = (span, signal, question) => speech.prepare(span, signal, question);
 translation.speechBusy = () => speech.running;
-translation.planSpeech = (text, language, nextReady) => speech.plan(text, language, nextReady);
+translation.planSpeech = (...args) => speech.plan(...args);
 translation.onLanguageChange = () => {
   show("speechTime", false);
   return speech.switchLanguage();

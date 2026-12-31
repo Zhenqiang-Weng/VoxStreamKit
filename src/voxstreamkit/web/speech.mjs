@@ -50,7 +50,14 @@ export function targetTempo(job, waiting, buffered) {
 
 // Map remaining playback time to soft word / character targets. Avoid
 // shortening short factual phrases with little redundant information.
-export function speechPlan(text, language, ahead, nextReady = false, firstPacketMs = 200) {
+function speechUnits(text, language) {
+  return ["zh", "ja", "ko"].includes(language)
+    ? text.match(/[\p{L}\p{N}]/gu)?.length ?? 0
+    : text.match(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu)?.length ?? 0;
+}
+
+export function speechPlan(text, language, ahead, nextReady = false, firstPacketMs = 200,
+    pace = 0, secondsPerUnit) {
   const cjk = text.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu)?.length ?? 0;
   const words = text.match(/[\p{Script=Latin}\p{N}]+/gu)?.length ?? 0;
   const size = cjk + 1.8 * words;
@@ -60,9 +67,25 @@ export function speechPlan(text, language, ahead, nextReady = false, firstPacket
   // is too generous for the current voice. Bound the effect of a slow packet.
   const projected = size / 7;
   const reserveMs = Math.round(Math.min(350, Math.max(100, firstPacketMs)));
+  const chars = ["zh", "ja", "ko"].includes(language);
+  // Forecast the next clause from confirmed input, not from how often the
+  // translator happens to finish. The current voice's effective seconds per
+  // unit include the existing tempo policy. Never change speed to meet a plan.
+  if (pace > 0 && cjk >= 8) {
+    const cost = secondsPerUnit ?? (chars ? 0.125 : 0.24);
+    const next = nextReady ? 1.5 : Math.min(3.5, Math.max(1.6, 11 / pace));
+    const available = Math.max(1.1, next + 0.35 - Math.max(ahead, reserveMs / 1000));
+    const normal = size * (chars ? 1.55 : 0.79) * cost;
+    if (normal > available || ahead + reserveMs / 1000 >= 2) {
+      const floor = Math.ceil(size * (chars ? 0.65 : 0.30));
+      const ceiling = Math.ceil(size * (chars ? 1.08 : 0.50));
+      const budget = Math.min(96, ceiling, Math.max(4, floor, Math.floor(available / cost)));
+      return {budget, backlogMs:Math.round(1000 * ahead), reserveMs, nextReady,
+        targetMs:Math.round(1000 * available), unitMs:Math.round(1000 * cost)};
+    }
+  }
   if (ahead * 1000 + reserveMs < 2000 && (!nextReady || projected <= 2)) return;
   const freeSeconds = Math.max(1.5, (nextReady ? 2 : 3.4) - ahead);
-  const chars = ["zh", "ja", "ko"].includes(language);
   const floor = Math.ceil(size * (chars ? 0.8 : 0.42));
   const ceiling = Math.ceil(size * (chars ? 1.4 : 0.65));
   const budget = Math.min(96, ceiling, Math.max(floor, Math.round(freeSeconds * (chars ? 8 : 4))));
@@ -120,6 +143,7 @@ export class SpeechPlayer {
     this.nodes.clear();
     this.onClock.clear();
     this.queue = [];
+    this.voiceCosts = new Map();
     this.firstPackets = [];
     this.playbackId = crypto.getRandomValues(new Uint32Array(4)).join("-");
     this.previous = null;
@@ -176,7 +200,7 @@ export class SpeechPlayer {
     return values[i] + (values[i+1] - values[i]) * (pos-i);
   }
 
-  plan(text, language, nextReady) {
+  plan(text, language, nextReady, pace) {
     if (!this.context) return;
     // The lead is already on the audio clock. Count the remaining raw
     // samples once, including audio the synthesizer has yet to deliver.
@@ -185,7 +209,8 @@ export class SpeechPlayer {
       const remaining = job.done ? job.ready : Math.max(job.ready, job.estimate - job.consumed);
       ahead += remaining / Math.max(1.4, this.speed);
     }
-    return speechPlan(text, language, ahead, nextReady, this.packetP95);
+    return speechPlan(text, language, ahead, nextReady, this.packetP95, pace,
+      this.voiceCosts.get(language));
   }
 
   // A speculative leader never enters the FIFO or the audio clock. Spend
@@ -285,6 +310,15 @@ export class SpeechPlayer {
         break;
       }
       if (!head.done) break;
+      const {language, text} = head.span;
+      const units = speechUnits(text, language);
+      // Ignore very short utterances whose opening/ending silence dominates.
+      if (units >= 4 && head.played > 0) {
+        const base = ["zh", "ja", "ko"].includes(language) ? 0.125 : 0.24;
+        const observed = Math.max(base * 0.6, Math.min(base * 1.6, head.played / units));
+        const old = this.voiceCosts.get(language) ?? base;
+        this.voiceCosts.set(language, 0.75 * old + 0.25 * observed);
+      }
       head.report("drained", {lead:this.lead * 1000, played:head.played, trimmed:head.tempo.trimmed});
       this.queue.shift();
     }

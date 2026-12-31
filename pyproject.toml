@@ -4,9 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "voxstreamkit"
-version = "0.8.0"
+version = "0.9.0"
 description = "Local streaming speech recognition, translation and text-to-speech for Apple Silicon with cross-platform ASR"
-license = "Apache-2.0"
+license = "PolyForm-Noncommercial-1.0.0"
 license-files = ["LICENSE"]
 authors = [{name = "VoxStreamKit contributors"}]
 keywords = ["speech", "streaming", "asr", "translation", "tts", "mlx", "pytorch"]
@@ -46,7 +46,7 @@ include = ["voxstreamkit", "voxstreamkit.*"]
 voxstreamkit = ["web/*.html", "web/*.css", "web/*.js", "web/*.mjs"]
 
 [tool.setuptools.data-files]
-"share/voxstreamkit" = ["examples/fleurs-cmn.wav", "MEDIA.md"]
+"share/voxstreamkit" = ["examples/fleurs-cmn.wav", "MEDIA.md", "ENFORCEMENT.md"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "."]

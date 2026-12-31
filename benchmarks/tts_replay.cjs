@@ -2,8 +2,11 @@
 // node benchmarks/tts_replay.cjs source.wav output_dir [tts_model_root] [threads]
 // Set VOX_BENCH_ENGLISH_ONLY=1 to replay the identical input without a language switch.
 // VOX_BENCH_PAIRS=N runs N alternating switch/English pairs with one resident server.
+// VOX_BENCH_RUNS=N repeats the selected route N times on the same resident server.
 // VOX_BENCH_ROUTE=ja,8000:en changes the language 8 seconds into a short recording.
+// VOX_BENCH_EXACT_INPUT=1 verifies canonical mono 16 kHz PCM16 against the wire.
 const fs = require("node:fs");
+const {createHash} = require("node:crypto");
 const path = require("node:path");
 const assert = require("node:assert/strict");
 const {spawn} = require("node:child_process");
@@ -12,10 +15,40 @@ const {setTimeout:delay} = require("node:timers/promises");
 const {chromium} = require("playwright-core");
 
 const [input, dir, model, threads = "1"] = process.argv.slice(2);
+// Chrome's signed-16 WAV decoder divides positive samples by 32767. Encoding
+// x / 32768 as an exact IEEE float prevents a one-unit drift at high levels.
+// Leave arbitrary WAV containers and the production decoder unchanged.
+function exactSample(file) {
+  const wav = fs.readFileSync(file);
+  assert(wav.length > 44 && wav.length % 2 === 0);
+  assert.equal(wav.toString("ascii", 0, 4), "RIFF");
+  assert.equal(wav.toString("ascii", 8, 16), "WAVEfmt ");
+  assert.equal(wav.readUInt32LE(16), 16);
+  assert.equal(wav.readUInt16LE(20), 1);
+  assert.equal(wav.readUInt16LE(22), 1);
+  assert.equal(wav.readUInt32LE(24), 16000);
+  assert.equal(wav.readUInt16LE(34), 16);
+  assert.equal(wav.toString("ascii", 36, 40), "data");
+  assert.equal(wav.readUInt32LE(40), wav.length - 44);
+  const pcm = wav.subarray(44);
+  const body = Buffer.alloc(44 + 2 * pcm.length);
+  wav.copy(body, 0, 0, 44);
+  body.writeUInt32LE(body.length - 8, 4);
+  body.writeUInt16LE(3, 20);
+  body.writeUInt32LE(64000, 28);
+  body.writeUInt16LE(4, 32);
+  body.writeUInt16LE(32, 34);
+  body.writeUInt32LE(body.length - 44, 40);
+  for (let i = 0; i < pcm.length; i += 2) body.writeFloatLE(pcm.readInt16LE(i) / 32768, 44 + 2 * i);
+  return {body, sha256:createHash("sha256").update(pcm).digest("hex")};
+}
+const exact = process.env.VOX_BENCH_EXACT_INPUT === "1" ? exactSample(input) : null;
 const port = process.env.VOX_BENCH_PORT || "8036", url = "http://127.0.0.1:" + port;
 const health = () => fetch(url + "/health").then(r => r.json());
 const pairs = Number(process.env.VOX_BENCH_PAIRS || 0);
 assert(Number.isSafeInteger(pairs) && pairs >= 0);
+const runs = Number(process.env.VOX_BENCH_RUNS || 1);
+assert(Number.isSafeInteger(runs) && runs >= 1 && !(pairs && runs > 1));
 const route = process.env.VOX_BENCH_ROUTE || "en,60000:ja,120000:en";
 const [initial, ...changes] = route.split(",");
 const schedule = {};
@@ -42,6 +75,23 @@ async function instrument(changesAt) {
     initial:$("target").value, states:[],
   };
   const now = () => performance.now();
+  // Capture the exact binary payloads sent to ASR. Hash only after playback,
+  // outside the timed portion, so a replay can prove its source track matches.
+  const sentPcm = [];
+  const send = WebSocket.prototype.send;
+  WebSocket.prototype.send = function(data) {
+    const result = send.call(this, data);
+    if (data instanceof Int16Array && new URL(this.url).pathname === "/v1/audio/stream") {
+      sentPcm.push(data.slice());
+    }
+    return result;
+  };
+  window.inputDigest = async () => {
+    const bytes = await new Blob(sentPcm).arrayBuffer();
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    const sha256 = Array.from(new Uint8Array(digest), v => v.toString(16).padStart(2, "0")).join("");
+    return {packets:sentPcm.length, samples:bytes.byteLength / 2, sha256};
+  };
   // Observe the UI at the actual transition, even if the next poll is a
   // second later and an early "done" would no longer be visible then.
   new MutationObserver(() => {
@@ -93,7 +143,7 @@ async function instrument(changesAt) {
     const ret = update.call(this, event, at);
     if (this.onset) run.onset ??= this.onset.at;
     if (event.compute_ms != null) {
-      run.rounds.push({end:event.end_ms, at, due:due.get(event.end_ms), compute:event.compute_ms, final:event.type === "final",
+      run.rounds.push({end:event.end_ms, at, due:due.get(event.end_ms), compute:event.compute_ms, timing:event.timing, final:event.type === "final",
         stable:this.confirmed, preview:this.draft, segment:event.segment});
     }
     if (event.type === "done") {
@@ -214,9 +264,10 @@ async function main() {
     browser = await chromium.launch({channel:"chrome", headless:true, args:[
       "--mute-audio", "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
     ]});
-    if (pairs) {
-      for (let i = 1; i <= pairs; i++) {
-        for (const mode of ["switch", "en"]) {
+    if (pairs || runs > 1) {
+      const modes = pairs ? ["switch", "en"] : [process.env.VOX_BENCH_ENGLISH_ONLY === "1" ? "en" : "switch"];
+      for (let i = 1; i <= (pairs || runs); i++) {
+        for (const mode of modes) {
           const folder = path.join(dir, mode + "-" + i);
           fs.mkdirSync(folder, {recursive:true});
           const offset = fs.statSync(serverLog).size;
@@ -245,9 +296,22 @@ async function replay(browser, server, info, folder, englishOnly) {
   try {
     const errors = [];
     page.on("pageerror", e => errors.push(String(e)));
-    await page.route("**/demo/sample.wav", r => r.fulfill({path:input, contentType:"audio/wav"}));
+    await page.route("**/demo/sample.wav", r => r.fulfill({
+      ...(exact ? {body:exact.body} : {path:input}), contentType:"audio/wav",
+    }));
     await page.goto(url);
     await page.waitForSelector("#service[data-state=ok]");
+    if (exact) {
+      const decoded = await page.evaluate(async () => {
+        const {pcm16} = await import("./demo/session.mjs");
+        const raw = await (await fetch("./demo/sample.wav")).arrayBuffer();
+        const ctx = new OfflineAudioContext(1, 1, 16000);
+        const digest = await crypto.subtle.digest("SHA-256", pcm16(await ctx.decodeAudioData(raw)));
+        return Array.from(new Uint8Array(digest), v => v.toString(16).padStart(2, "0")).join("");
+      });
+      assert.equal(decoded, exact.sha256, "Browser failed to decode exact PCM");
+      console.log("verified browser input", decoded);
+    }
     await page.selectOption("#target", englishOnly ? "en" : initial);
     await page.evaluate(instrument, englishOnly ? {} : schedule);
     if (model) {
@@ -283,13 +347,17 @@ async function replay(browser, server, info, folder, englishOnly) {
       if (Date.now() > until || status.state === "转写中断") throw new Error(JSON.stringify(status));
     }
     sampler.kill();
-    const run = await page.evaluate(() => {
+    const run = await page.evaluate(async () => {
       const run = window.run;
       run.epoch = performance.timeOrigin;
       run.translation = document.getElementById("translation").textContent;
+      run.inputPcm = await window.inputDigest();
       return run;
     });
     save("run.json", {...run, mem, info, args, errors, serverPid:server.pid, endInfo:await health()});
+    assert.equal(run.inputPcm.packets, run.packets);
+    assert.equal(run.inputPcm.samples, run.elapsed * 16);
+    if (exact) assert.equal(run.inputPcm.sha256, exact.sha256, "ASR input differs from original WAV");
     assert.equal(run.completed.translation, "已同步");
     assert.equal(run.completed.queued + run.completed.nodes, 0);
     assert(run.completed.at >= run.inputDone);

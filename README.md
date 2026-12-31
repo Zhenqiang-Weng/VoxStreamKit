@@ -1,12 +1,18 @@
 # VoxStreamKit
 
+**个人仅限非商业使用。** 自 v0.9.0 起采用 [PolyForm Noncommercial 1.0.0](LICENSE)。教育机构、慈善组织等享有原文列明的例外。[许可范围与历史版本](#开发与许可) · [违规线索与奖励规则](ENFORCEMENT.md)
+
+Personal use is limited to noncommercial purposes. Source available under [PolyForm Noncommercial 1.0.0](LICENSE), including its listed organizational exceptions. Earlier Apache-2.0 releases retain their original terms.
+
 **专为 Apple M4 设计的本地实时语音工具包。** 用麦克风、音频文件或 WebSocket 输入语音，网页并排显示原文和译文。识别每 **200 ms** 更新预览，每 **1 秒** 确认一次。M4 翻译优先为实时识别让出计算时间，并参考上一句定稿。切换目标语言时先翻译最新句，再补齐历史字幕。
 
 M4 上可以启用 Metal 算子和量化权重。语音识别也支持 PyTorch，可在 CPU、MPS 和 CUDA 上运行。可选的[语音合成](API.md#流式朗读译文)用 CPU 逐帧生成译文语音，识别与翻译继续使用 MLX。
 
 VoxStreamKit provides local streaming speech recognition, translation and optional spoken translations on Apple M4. The ASR backend also runs on CPU, MPS and CUDA through PyTorch.
 
-[语言切换演示 · 20 秒](https://github.com/Zhenqiang-Weng/VoxStreamKit/releases/download/v0.8.0/voxstreamkit-v0.8.0-language-switch.mp4) · [完整同传演示 · 3 分 09 秒](https://github.com/Zhenqiang-Weng/VoxStreamKit/releases/download/v0.8.0/voxstreamkit-v0.8.0-live-interpretation.mp4) · [使用指南](GUIDE.md) · [API](API.md) · [M4 同传实测](benchmarks/TTS.md)
+**v0.9.0** 根据近期语速、译音时长和播放积压调整译文长度。连续两轮预览支持同一分句边界时，可提前提交已确认的正文。播放速度上限保持不变。[M4 真人录音实测](benchmarks/TTS.md#真人录音连续回放实测) · [使用指南](GUIDE.md) · [API](API.md)
+
+[v0.8.0 语言切换演示 · 20 秒](https://github.com/Zhenqiang-Weng/VoxStreamKit/releases/download/v0.8.0/voxstreamkit-v0.8.0-language-switch.mp4) · [v0.8.0 完整同传演示 · 3 分 09 秒](https://github.com/Zhenqiang-Weng/VoxStreamKit/releases/download/v0.8.0/voxstreamkit-v0.8.0-live-interpretation.mp4)
 
 [![点击下载完整同传视频。上方为原文和浅绿色预览，下方为正在播放的译文，右侧为实测耗时。](examples/interpretation-preview.png)](https://github.com/Zhenqiang-Weng/VoxStreamKit/releases/download/v0.8.0/voxstreamkit-v0.8.0-live-interpretation.mp4)
 
@@ -160,4 +166,13 @@ for event in stream.finish():
 
 无权重测试可用 `uv sync --locked --extra dev --extra api` 后执行 `.venv/bin/pytest -q`。若需要保留 MLX 或 PyTorch，请在同步时一并指定相应的 extra。真实权重测试和缓存接口见[使用指南](GUIDE.md)。
 
-代码使用 [Apache-2.0](LICENSE)。模型权重需单独下载。随附音频、演示和数据来源见[素材与署名](MEDIA.md)。
+自 v0.9.0 起，项目自有软件使用 [PolyForm Noncommercial 1.0.0 原文](LICENSE)，属于源码可见的非商用许可。
+
+- 个人可以用于没有预期商业应用的学习、实验、研究、私人娱乐和兴趣项目。以个人名义接收费外包、经营付费 API 或将软件集成到收费产品中，通常属于商业用途。
+- 一般企业的商业使用，包括用于营利性业务的内部部署，不在本许可范围内。是否对最终用户单独收费不是唯一判断依据。
+- 原文允许慈善组织、教育机构、公共研究机构、公共安全或卫生组织、环保组织和政府机构使用，不因经费来源或资助义务额外限制其项目。机构例外不自动延伸给合作企业或成员的个人商业项目。
+- 复制、分发和修改须遵循原文，包括传递许可条款或其网址及适用的通知。以上是便于阅读的说明，具体范围以英文许可证原文为准。
+
+[v0.8.0](https://github.com/Zhenqiang-Weng/VoxStreamKit/releases/tag/v0.8.0) 及此前按 [Apache-2.0](LICENSES/Apache-2.0.txt) 授权的内容仍适用原许可。历史许可不自动覆盖后续新增代码。模型权重、依赖和第三方素材沿用各自许可，详见[素材与署名](MEDIA.md)。
+
+任何人都可提交合法取得的违规线索。满足[独立奖励规则](ENFORCEMENT.md)的报告人可获得对应实收民事赔偿及和解款的 100%。报告行为本身不授予代理、诉讼、和解或收款权限。

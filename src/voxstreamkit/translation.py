@@ -6,6 +6,7 @@ import multiprocessing
 import os
 import re
 import signal
+import unicodedata
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import asynccontextmanager
 from functools import lru_cache
@@ -39,21 +40,92 @@ def _prompt(source, target, text):
     return f"Translate the following segment into {en}, without additional explanation.\n\n{text}"
 
 
+def _spoken_input(text):
+    """Tighten common discourse markers without clipping a clause at a word limit."""
+    if re.search(r"[「『“《\"']", text):
+        return text
+    text = re.sub(r"^(?:简单来说|换句话说|也就是说|大家看一下)[，,](?=.{6})", "", text)
+    text = re.sub(r"^(?:那么|那)(?=接下来|我们|现在)", "", text)
+    text = re.sub(r"(如果|即便|即使|假如)说(?=[你我他她它这那])", r"\1", text)
+    text = re.sub(r"([讲看谈说想试问])一\1", r"\1\1", text)
+    text = re.sub(r"(非常|特别|真的)\1", r"\1", text)
+    return text
+
+
+def _spoken_result(target, result, budget):
+    """Prefer the shorter equivalent only when the first decode exceeds its target."""
+    if target == "ja" and len(result) > budget and not re.search("[「『“]", result):
+        # One uncertainty marker suffices. Keep the sentence-final hedge.
+        return re.sub(r"(?:おそらく|たぶん)(?=[^。！？]*かもしれ(?:ません|ない))", "", result)
+    if target != "en" or len(result.split()) <= budget or re.search(r"""["“‘«]""", result):
+        return result
+    for words, short in (
+        ("in order to", "to"),
+        ("at this point in time", "now"),
+        ("a large number of", "many"),
+        ("due to the fact that", "because"),
+        ("as a result of", "because of"),
+        ("prior to", "before"),
+        ("in the event that", "if"),
+        ("I would like to", "I'd like to"),
+    ):
+        pattern = rf"\b{words}\b"
+        result = re.sub(
+            pattern,
+            lambda m, s=short: s[0].upper() + s[1:] if m[0][0].isupper() else s,
+            result,
+            flags=re.IGNORECASE,
+        )
+    return result
+
+
+_SHORT_SUBTITLES = (
+    ("机场将于本周五重新开始对外开放。", "Airport reopens Friday."),
+    ("如果没有购票的话，是不能入场的。", "No tickets, no entry."),
+)
+
+
+def _short_subtitles(source, target, text, budget):
+    """Use brief examples for independent clauses under pressure, never for drafts."""
+    if source != "zh" or target != "en" or not budget:
+        return False
+    # Preserve real context for references, numbers, quoted speech and short facts.
+    if re.search(
+        r"^(?:这|那|前者|后者|其|他|她|它|上述|因此|所以|否则|对此)|"
+        r"[0-9A-Z《「“]|百分之|如果|除非|只要|不能|不要|没有|不得|禁止",
+        text,
+    ):
+        return False
+    return budget <= len(re.findall(r"[\u4e00-\u9fff]", text)) * 0.5
+
+
 def _messages(source, target, text, context, speech_budget=None):
     if not context and not speech_budget:
         return _prompt(source, target, text), ""
     zh, en = LANGUAGES[target]
     if speech_budget:
+        if _short_subtitles(source, target, text, speech_budget):
+            # Fixed target prefix: prefill two compact examples without decoding them.
+            # The source is not truncated, even when the requested time is infeasible.
+            examples = "\n".join(f"{i}. {s}" for i, (s, _) in enumerate(_SHORT_SUBTITLES, 1))
+            prefix = "\n".join(f"{i}. {t}" for i, (_, t) in enumerate(_SHORT_SUBTITLES, 1))
+            current = " ".join(_spoken_input(text).splitlines())
+            return (
+                f"逐行翻译为{zh}同传字幕，每行少于{speech_budget}词，去掉赘词，只输出译文："
+                f"\n\n{examples}\n3. {current}",
+                f"{prefix}\n3.",
+            )
         # A speaking target, never a token limit. A complete thought may run over.
         chars = target in ("zh", "ja", "ko")
         if source in ("zh", "yue") or target == "zh":
             unit = "字" if chars else "词"
-            line = "第2行" if context else "译文"
             numbering = "保留编号，" if context else ""
             instruction = (
-                f"将以下文本逐行翻译为简洁自然的{zh}，{line}尽量不超过{speech_budget}个{unit}。"
-                f"保留原意、数字、术语和否定，省略赘词，{numbering}只输出译文："
+                f"将以下口语逐行翻译成极简{zh}字幕，尽量不超过{speech_budget}个{unit}。"
+                f"保留专名、数字、条件和否定，去掉赘词，{numbering}只输出译文："
             )
+            if source == "zh":
+                text = _spoken_input(text)
         else:
             unit = "characters" if chars else "words"
             part = "line 2" if context else "the translation"
@@ -78,18 +150,60 @@ def _messages(source, target, text, context, speech_budget=None):
     return f"{instruction}\n\n1. {previous}\n2. {current}", f"1. {translated}\n2."
 
 
+def _numbers(text):
+    """Compare short spoken ordinals and percentages with their printed equivalents."""
+    digits = "零一二三四五六七八九"
+
+    def numeral(match):
+        prefix, value = match.groups()
+        if "十" in value:
+            ten, one = value.split("十")
+            n = 10 * digits.index(ten or "一") + digits.index(one or "零")
+        else:
+            n = digits.index(value)
+        return str(n) + ("%" if prefix == "百分之" else "")
+
+    text = unicodedata.normalize("NFKC", text)
+    text = re.sub(
+        r"(百分之|第)([一二三四五六七八九]?十[一二三四五六七八九]?|[零一二三四五六七八九])"
+        r"(?![零一二三四五六七八九十百千万亿]|点[零一二三四五六七八九])",
+        numeral,
+        text,
+    )
+    text = re.sub(
+        r"(?<![零一二三四五六七八九十百千万亿点])(二|三|四|五|六|七|八|九)(?=[个项次种条份台点])",
+        lambda m: str(digits.index(m[0])),
+        text,
+    )
+    text = re.sub(r"(?<=\d)\s*(?:percent\b|パーセント|%)", "%", text, flags=re.I)
+    return sorted(re.findall(r"\d+(?:[.:/]\d+)*%?", text))
+
+
 def _lost_detail(source, target, text, result):
     """Conservative retry signals, not an estimate of translation quality."""
-    numbers = r"\d+(?:[.:/]\d+)*%?"
-    if sorted(re.findall(numbers, text)) != sorted(re.findall(numbers, result)):
+    if _numbers(text) != _numbers(result):
         return True
     identifiers = re.findall(r"\b[A-Z][A-Z0-9-]+\b", text, re.ASCII)
     if any(term.casefold() not in result.casefold() for term in identifiers):
         return True
-    if source in ("zh", "yue") and re.search(r"不是|不能|不可|没有|不要|不得|并不|从未|禁止", text):
+    if source in ("zh", "yue") and target in ("ja", "en"):
+        if target == "en" and (
+            re.search(r"[\u4e00-\u9fff]", result)
+            or (text.endswith(("？", "?")) and "?" not in result)
+            or (text.startswith(("什么是", "为什么", "怎么", "如何")) and "?" not in result)
+        ):
+            return True
+        if "百分之" in text and not re.search(r"[%％]|percent|パーセント", result, re.I):
+            return True
+    if source in ("zh", "yue") and re.search(
+        r"不是|不能|不可|没有|不要|不得|并不|从未|禁止|([\u4e00-\u9fff])[\u4e00-\u9fff]{1,3}不\1",
+        text,
+    ):
         if target == "en":
             return not re.search(
-                r"\b(?:no|not|never|without|neither|cannot)\b|n['’]t\b", result, re.I
+                r"\b(?:no|not|never|without|neither|cannot|rather than|instead of)\b|n['’]t\b",
+                result,
+                re.I,
             )
         if target == "ja":
             return not re.search("ない|なく|ません|ずに|禁止|ぬ[。？]|違う", result)
@@ -201,8 +315,14 @@ def _translate(path, source, target, text, slot, m4, draft, context=None, speech
                 raise RuntimeError("Translation exceeded token budget")
             pieces.append(part.text)
         result = "".join(pieces).strip()
-    if speech_budget and (not result or _lost_detail(source, target, text, result)):
-        return _translate(path, source, target, text, slot, m4, "", context)
+    if speech_budget:
+        example_leak = _short_subtitles(source, target, text, speech_budget) and (
+            any(example in result for _, example in _SHORT_SUBTITLES)
+            or re.search(r"(?:^|\n)\s*\d+[.、]\s", result)
+        )
+        if not result or example_leak or _lost_detail(source, target, text, result):
+            return _translate(path, source, target, text, slot, m4, "", context)
+        result = _spoken_result(target, result, speech_budget)
     if context:
         previous, translated = context
         leaked = previous != text and len(translated) >= 12 and result.startswith(translated)

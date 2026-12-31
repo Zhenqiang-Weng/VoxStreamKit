@@ -147,3 +147,86 @@ def test_loss_of_negation_number_or_identifier_retries_without_speech_budget(mon
     assert not mt._lost_detail("zh", "en", source, full)
     assert mt._lost_detail("zh", "ja", "不能跑。", "走って。")
     assert not mt._lost_detail("zh", "ja", "不能跑。", "走れません。")
+
+
+def test_spoken_prompt_removes_discourse_only_in_speech_mode():
+    source = "简单来说，如果说你没有带上M4，需要等15分钟。"
+    normal, _ = mt._messages("zh", "en", source, None)
+    short, _ = mt._messages("zh", "en", source, None, 7)
+    assert source in normal
+    assert "如果你没有带上M4，需要等15分钟。" in short
+    assert "简单来说" not in short and "7个词" in short
+    quoted = "简单来说，“讲一讲”是本节课的标题。"
+    assert mt._spoken_input(quoted) == quoted
+
+
+def test_spoken_output_over_budget_preserves_facts_and_may_still_overrun():
+    text = "In order to use M4, do not wait more than 12 seconds."
+    compact = mt._spoken_result("en", text, 4)
+    assert compact == "To use M4, do not wait more than 12 seconds."
+    assert mt._spoken_result("en", text, 22) == text
+    assert mt._spoken_result("ja", text, 4) == text
+    assert mt._spoken_result("en", 'He said "in order to" three times.', 4).count("in order") == 1
+    assert mt._lost_detail("zh", "en", "大概百分之五十。", "Some of them.")
+    assert mt._lost_detail("zh", "en", "什么时候开始？", "It starts today.")
+    assert not mt._lost_detail("zh", "en", "什么时候开始？", "When does it start?")
+    assert mt._lost_detail("zh", "en", "不可以。", "不可以。")
+
+
+def test_spoken_numeric_guard_matches_printed_forms_without_permitting_changed_values():
+    source = "第三项没有超过百分之九十。"
+    assert not mt._lost_detail("zh", "ja", source, "3番目は90％を超えていない。")
+    assert not mt._lost_detail("zh", "en", source, "Item 3 does not exceed 90 percent.")
+    for bad in [
+        "Item 4 does not exceed 90 percent.",
+        "Item 3 does not exceed 9 percent.",
+        "Item 3 does not exceed 90.",
+        "Item 3 exceeds 90 percent.",
+    ]:
+        assert mt._lost_detail("zh", "en", source, bad)
+    assert not mt._lost_detail("zh", "ja", "五个步骤，第二十项。", "5つの手順、20番目。")
+    assert not mt._lost_detail("zh", "ja", "第三点，百分之九十。", "特に3番目の点は90％。")
+    assert mt._lost_detail("zh", "ja", "失败率是百分之九。", "失敗率は90％。")
+
+
+def test_brief_subtitle_prefix_is_only_used_for_independent_clauses():
+    context = ("这个港口已经关闭。", "This port has closed.")
+    standalone = "市区的公共交通已经恢复正常。"
+    prompt, prefix = mt._messages("zh", "en", standalone, context, 5)
+    assert standalone in prompt and prefix.endswith("3.")
+    assert mt._messages("zh", "en", standalone, context, 14)[1].endswith("2.")
+    for s in ("这意味着很快就能重新出发。", "卡车要绕行35公里。", "如果你错过了最后一班车，"):
+        prompt, prefix = mt._messages("zh", "en", s, context, 4)
+        assert context[0] in prompt and context[1] in prefix
+    assert not mt._short_subtitles("zh", "ja", standalone, 4)
+    assert not mt._short_subtitles("zh", "en", standalone, None)
+    assert mt._lost_detail("zh", "en", "只看质量不看价格。", "Choose quality and price.")
+    assert not mt._lost_detail("zh", "en", "只看质量不看价格。", "Choose quality, not price.")
+    assert mt._lost_detail("zh", "en", "什么是大语言模型。", "Large language model.")
+
+
+def test_style_example_cannot_be_returned_as_spoken_text(monkeypatch):
+    source = "今年的参赛人数又增加了很多。"
+    calls = []
+    tokenizer = SimpleNamespace(
+        apply_chat_template=lambda messages, **_: [messages[0]["content"]],
+        encode=lambda text, **_: [text],
+    )
+
+    def generate(model, tokenizer, tokens, max_tokens):
+        calls.append(tokens)
+        text = mt._SHORT_SUBTITLES[0][1] if len(calls) == 1 else "Many more entered this year."
+        yield SimpleNamespace(finish_reason="stop", text=text)
+
+    monkeypatch.setitem(sys.modules, "mlx_lm", SimpleNamespace(stream_generate=generate))
+    monkeypatch.setattr(mt, "_load", lambda _: (None, tokenizer))
+    text = mt._translate("", "zh", "en", source, 0, False, "", None, 4)
+    assert text == "Many more entered this year."
+    assert len(calls) == 2 and calls[1] == [mt._prompt("zh", "en", source)]
+
+
+def test_compact_japanese_keeps_uncertainty_and_numbers():
+    sentence = "おそらく90％の人は知らないかもしれません。"
+    assert mt._spoken_result("ja", sentence, 12) == "90％の人は知らないかもしれません。"
+    assert mt._spoken_result("ja", "おそらく雨です。", 5) == "おそらく雨です。"
+    assert mt._spoken_result("ja", "「" + sentence + "」", 6) == "「" + sentence + "」"

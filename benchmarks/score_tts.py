@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import hashlib
 import json
 import re
 import wave
@@ -242,7 +243,22 @@ def validate_rounds(run, rows):
     assert [r["end_ms"] for r in rows] == ends
 
 
-def score(folder):
+def verify_input(source, run):
+    """Compare the PCM used to render a video with the actual WebSocket payloads."""
+    with wave.open(str(source), "rb") as wav:
+        if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (16000, 1, 2):
+            raise ValueError("Expected 16 kHz mono PCM16")
+        data = wav.readframes(wav.getnframes())
+    sent = run.get("inputPcm")
+    if (
+        not sent
+        or sent["samples"] * 2 != len(data)
+        or sent["sha256"] != hashlib.sha256(data).hexdigest()
+    ):
+        raise ValueError("Original audio does not match the measured ASR input")
+
+
+def score(folder, *, reference=None):
     run = json.loads((folder / "run.json").read_text())
     if "ERROR:" in (folder / "server.log").read_text():
         raise ValueError(f"Server reported an error. Inspect {folder / 'server.log'}")
@@ -314,6 +330,8 @@ def score(folder):
                 plan = plans.get((e["start"], e["end"], e["language"]))
                 if plan:
                     row["speech_budget"] = plan["budget"]
+                    row["target_playback_ms"] = plan.get("targetMs")
+                    row["observed_unit_ms"] = plan.get("unitMs")
                     row["estimated_backlog_ms"] = plan["backlogMs"]
                     row["first_packet_reserve_ms"] = plan.get("reserveMs")
                     row["next_ready"] = int(plan["nextReady"])
@@ -437,6 +455,14 @@ def score(folder):
             },
             **playback(folder, run),
         }
+    if reference is not None:
+        if __package__:
+            from .compare import accuracy
+        else:
+            from compare import accuracy
+        summary["cer"] = accuracy(reference, run["final"])
+        if not summary["cer"]["chars"]:
+            raise ValueError("Empty reference transcript")
     (folder / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     return run, summary
 
@@ -444,9 +470,12 @@ def score(folder):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("runs", type=Path, nargs="+")
+    p.add_argument("--reference", type=Path, help="Independent UTF-8 transcript for CER")
+    args = p.parse_args()
+    transcript = args.reference.read_text(encoding="utf-8") if args.reference else None
     reference = None
-    for folder in p.parse_args().runs:
-        run, summary = score(folder)
+    for folder in args.runs:
+        run, summary = score(folder, reference=transcript)
         print(folder, json.dumps(summary, indent=2))
         if reference:
             print("ASR final identical:", run["final"] == reference["final"])

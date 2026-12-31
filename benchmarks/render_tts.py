@@ -3,6 +3,7 @@
 import argparse
 import bisect
 import csv
+import hashlib
 import json
 import math
 import re
@@ -157,9 +158,11 @@ def waveform(path, n, accent):
     with wave.open(str(path)) as f:
         assert f.getnchannels() == 1 and f.getsampwidth() == 2
         data = np.frombuffer(f.readframes(f.getnframes()), dtype="<i2").astype(float)
-    # One vertical slice per video frame. Use a separate scale for each channel.
-    chunks = len(data) // n
-    a = np.sqrt((data[: chunks * n].reshape(n, chunks) ** 2).mean(axis=1))
+        rate = f.getframerate()
+    # Round each boundary on the actual audio clock. At 16 kHz / 24 fps a
+    # fixed 666-sample hop drifts by 180 ms over three minutes.
+    edges = np.arange(n, dtype=np.int64) * rate // FPS
+    a = np.sqrt(np.add.reduceat(data**2, edges) / np.diff(edges, append=len(data)))
     bars = np.clip((a / max(1, np.percentile(a, 98))) ** 0.62, 0, 1) * 22
     out = Image.new("RGB", (n * 4 + 1400, 48), NAVY)
     d = ImageDraw.Draw(out)
@@ -175,7 +178,7 @@ def samples(path):
 
 
 class Replay:
-    def __init__(self, folder, wav, credit="", from_confirmation=False):
+    def __init__(self, folder, wav, credit="", from_confirmation=False, manifest=None):
         self.credit = credit
         self.from_confirmation = from_confirmation
         r = self.run = json.loads((folder / "run.json").read_text())
@@ -186,6 +189,26 @@ class Replay:
         source_frames, audio_frames = samples(wav), samples(self.audio)
         self.source = waveform(wav, source_frames, MINT)
         self.target = waveform(self.audio, audio_frames, APRICOT)
+        self.labels = []
+        self.label_times = []
+        if manifest:
+            items = json.loads(manifest.read_text(encoding="utf-8"))
+            with wave.open(str(wav)) as stream:
+                previous = 0
+                for i, item in enumerate(items, 1):
+                    a, b = (
+                        round(item[key] * stream.getframerate() / 1000)
+                        for key in ("start_ms", "end_ms")
+                    )
+                    if not previous <= a < b <= stream.getnframes():
+                        raise ValueError(f"Invalid time range in clip {i}")
+                    stream.setpos(a)
+                    if hashlib.sha256(stream.readframes(b - a)).hexdigest() != item["pcm_sha256"]:
+                        raise ValueError(f"Recording mismatch in clip {i}")
+                    previous = b
+                    name = item.get("author", "真人朗读")
+                    self.labels.append(f"{i:02d} / {len(items):02d}     ·     {name}")
+                    self.label_times.append(item["start_ms"])
         # Keep the source, actual audio, late subtitle updates and final page
         # transition on the same clock. Never stretch a waveform over a tail.
         self.translated = max((m["end"] - r["start"] for m in r["mt"]), default=0)
@@ -248,9 +271,14 @@ class Replay:
         phase = "全部完成" if ms >= self.completed else ""
         if not phase and ms >= self.final_at:
             phase = "正在完成翻译" if ms < self.translated else "正在播完译文"
-        key = (idx, j, switch, playing, ready, phase)
+        clip = max(0, bisect.bisect_right(self.label_times, ms) - 1)
+        key = (idx, j, switch, playing, ready, phase, clip)
         if self.cached != key:
             self.current = self.draw(idx, j, active, playing, target, phase, ready)
+            if self.labels:
+                label(
+                    ImageDraw.Draw(self.current), 600, 184, self.labels[clip], 21, MINT, "cn", "mm"
+                )
             self.cached = key
         image = self.current.copy()
         d = ImageDraw.Draw(image)
@@ -363,46 +391,71 @@ class Replay:
         )
         raw = m["tts"]
         submitted = len(self.run["commits"])
+        started = len(self.clips)
+        if submitted != started:
+            label(
+                d,
+                1530,
+                231,
+                f"提交 {submitted} 段   ·   起播 {started} 段   ·   "
+                f"未起播 {submitted - started} 段",
+                25,
+                MUTED,
+                "cn",
+                "rm",
+            )
         count = int(np.isfinite(self.wait).sum())
         over = int((self.wait > 2000).sum())
         primary, secondary = "play_ms", "confirmed_to_play_ms"
         if self.from_confirmation:
             primary, secondary = secondary, primary
-        for i, (name, value, unit, color, desc) in enumerate(
-            [
+        cards = [
+            (
+                "原文确认到起播 P95" if self.from_confirmation else "起播等待 P95",
+                f"{raw[primary]['p95_nearest_rank'] / 1000:.3f}",
+                "s",
+                APRICOT,
+                f"最近秩   ·   {count - over}/{count} 段在 2 秒内",
+            ),
+            (
+                "识别每轮 P95",
+                f"{m['asr_return_ms']['p95']:.1f}",
+                "ms",
+                MINT,
+                "包含排队、计算与回传",
+            ),
+            (
+                "识别超时率",
+                f"{100 * m['over_200_ms'] / len(self.times):.2f}",
+                "%",
+                MINT,
+                f"超过 200 ms   ·   {m['over_200_ms']}/{len(self.times)} 轮",
+            ),
+        ]
+        if "cer" in m:
+            cer = m["cer"]
+            cards.insert(
+                0,
                 (
-                    "原文确认到起播 P95" if self.from_confirmation else "起播等待 P95",
-                    f"{raw[primary]['p95_nearest_rank'] / 1000:.3f}",
-                    "s",
-                    APRICOT,
-                    f"最近秩   ·   {count - over}/{count} 段在 2 秒内",
-                ),
-                (
-                    "识别每轮 P95",
-                    f"{m['asr_return_ms']['p95']:.1f}",
-                    "ms",
-                    MINT,
-                    "包含排队、计算与回传",
-                ),
-                (
-                    "识别超时率",
-                    f"{100 * m['over_200_ms'] / len(self.times):.2f}",
+                    "识别字错率 CER",
+                    f"{cer['cer']:.2f}",
                     "%",
-                    MINT,
-                    f"超过 200 ms   ·   {m['over_200_ms']}/{len(self.times)} 轮",
+                    WHITE,
+                    f"{cer['errors']} 次编辑   ·   {cer['chars']} 个参考字符",
                 ),
-            ]
-        ):
-            x = 69 + i * 495
-            d.rounded_rectangle((x, 387, x + 470, 624), radius=22, fill=PANEL)
-            metric(d, x + 34, 444, name, value, unit, color, desc)
+            )
+        width = (1463 - 24 * (len(cards) - 1)) // len(cards)
+        for i, (name, value, unit, color, desc) in enumerate(cards):
+            x = 69 + i * (width + 24)
+            d.rounded_rectangle((x, 387, x + width, 624), radius=22, fill=PANEL)
+            metric(d, x + 26, 444, name, value, unit, color, desc)
         label(
             d,
             70,
             697,
             ("译文提交到起播" if self.from_confirmation else "分句确认到起播")
             + f" P95（最近秩）   {raw[secondary]['p95_nearest_rank'] / 1000:.3f} 秒"
-            f"      /      完整播放   {raw['uninterrupted_sentences']}/{submitted} 段"
+            f"      /      起播后播完   {raw['uninterrupted_sentences']}/{started} 段"
             f"      /      平均倍速   {raw['scheduled_tempo']:.2f}×",
             26,
             WHITE,
@@ -413,16 +466,27 @@ class Replay:
         return image
 
 
-def encode(replay, source, out, *, summary=True):
+def encode(replay, source, out, *, summary=True, lossless_tracks=False):
     frames = replay.frames + (FPS * 6 if summary else 0)
-    # Keep the Mandarin original audible, ducking it only under voiced output.
-    # Pad all three tracks through the last video frame so players that stop
-    # on audio EOF still display the last subtitle and the completed state.
+    # The default mix spans the end card. Lossless tracks must retain the
+    # original sample count, rate and levels, including any trailing silence.
+    if lossless_tracks:
+        if __package__:
+            from .score_tts import verify_input
+        else:
+            from score_tts import verify_input
+        verify_input(source, replay.run)
     pad = f"apad=whole_len={frames * 48000 // FPS}"
-    fx = (
-        "[1:a]aresample=48000,acompressor=threshold=0.15:ratio=2:attack=5:release=120:makeup=2.9,"
+    inputs = (
+        "[1:a]aresample=48000,acompressor=threshold=0.013:ratio=3.5:attack=3:release=180:makeup=11,"
+        f"{pad}[bed];[2:a]aresample=48000,{pad},asplit[key][voice];"
+        if lossless_tracks
+        else "[1:a]aresample=48000,acompressor=threshold=0.15:ratio=2:"
+        "attack=5:release=120:makeup=2.9,"
         f"{pad},asplit[orig][bed];[2:a]aresample=48000,{pad},asplit=3[tts][key][voice];"
-        "[bed][key]sidechaincompress=threshold=0.006:ratio=8:attack=6:release=350[low];"
+    )
+    fx = (
+        inputs + "[bed][key]sidechaincompress=threshold=0.006:ratio=8:attack=6:release=350[low];"
         "[low]volume=0.68[bg];[voice]volume=1.8[fg];"
         "[bg][fg]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.9:level=false:latency=true[mix]"
     )
@@ -453,9 +517,9 @@ def encode(replay, source, out, *, summary=True):
         "-map",
         "[mix]",
         "-map",
-        "[tts]",
+        "2:a:0" if lossless_tracks else "[tts]",
         "-map",
-        "[orig]",
+        "1:a:0" if lossless_tracks else "[orig]",
         "-c:v",
         "libx264",
         "-pix_fmt",
@@ -476,14 +540,19 @@ def encode(replay, source, out, *, summary=True):
         "bt709",
         "-color_primaries",
         "bt709",
-        "-c:a",
+        "-c:a:0",
         "aac",
-        "-b:a",
+        "-b:a:0",
         "128k",
-        "-ac",
+        "-ac:a:0",
         "1",
-        "-ar",
+        "-ar:a:0",
         "48000",
+        *(
+            ["-c:a:1", "alac", "-c:a:2", "alac"]
+            if lossless_tracks
+            else ["-c:a:1", "aac", "-c:a:2", "aac", "-b:a:1", "128k", "-b:a:2", "128k"]
+        ),
         "-disposition:a:0",
         "default",
         "-disposition:a:1",
@@ -522,6 +591,12 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--credit", default="", help="Source attribution in the end card")
+    parser.add_argument("--manifest", type=Path, help="Show source clips after checking their PCM")
+    parser.add_argument(
+        "--lossless-tracks",
+        action="store_true",
+        help="Require a WebSocket PCM match and embed the two unmodified WAVs as ALAC",
+    )
     parser.add_argument(
         "--no-summary", action="store_true", help="End after the last spoken phrase"
     )
@@ -534,8 +609,14 @@ if __name__ == "__main__":
         "--still", type=float, help="Save one PNG frame at the specified time in seconds"
     )
     args = parser.parse_args()
-    replay = Replay(args.folder, args.source, args.credit, args.from_confirmation)
+    replay = Replay(args.folder, args.source, args.credit, args.from_confirmation, args.manifest)
     if args.still is not None:
         replay.frame(round(args.still * FPS)).save(args.output)
     else:
-        encode(replay, args.source, args.output, summary=not args.no_summary)
+        encode(
+            replay,
+            args.source,
+            args.output,
+            summary=not args.no_summary,
+            lossless_tracks=args.lossless_tracks,
+        )

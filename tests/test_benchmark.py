@@ -1,4 +1,6 @@
+import hashlib
 import json
+import wave
 from dataclasses import replace
 
 import numpy as np
@@ -20,11 +22,34 @@ from benchmarks.score_tts import (
     stats,
     switch_delays,
     validate_rounds,
+    verify_input,
 )
 from benchmarks.score_tts_questions import body_timings, question_rows
 from benchmarks.score_tts_series import audio_clock, handovers, pooled_scores
 from voxstreamkit.rescore import Revision
 from voxstreamkit.stream import Event, Stats
+
+
+def test_demo_checks_the_same_samples_sent_over_the_wire(tmp_path):
+    pcm = np.array([-32768, -1, 0, 1, 32767], dtype="<i2").tobytes()
+    run = {"inputPcm": {"sha256": hashlib.sha256(pcm).hexdigest(), "samples": 5}}
+    path = tmp_path / "source.wav"
+
+    def write(samples, rate=16000):
+        with wave.open(str(path), "wb") as output:
+            output.setparams((1, 2, rate, 0, "NONE", "NONE"))
+            output.writeframes(samples)
+
+    write(pcm)
+    verify_input(path, run)
+    with pytest.raises(ValueError, match="measured"):
+        verify_input(path, {})
+    write(pcm[:-1] + b"\x00")
+    with pytest.raises(ValueError, match="measured"):
+        verify_input(path, run)
+    write(pcm, rate=24000)
+    with pytest.raises(ValueError, match="16 kHz"):
+        verify_input(path, run)
 
 
 def test_question_replay_spreads_whole_pairs_between_language_switches():
@@ -173,7 +198,9 @@ def test_prefetch_preserves_transport_and_confirmed_playback_timings(tmp_path):
     (tmp_path / "run.json").write_text(json.dumps(run))
     (tmp_path / "server.log").write_text("")
     (tmp_path / "speech.pcm").write_bytes(np.full(800, 8000, dtype="<i2").tobytes())
-    _, summary = score(tmp_path)
+    _, summary = score(tmp_path, reference="你 好！")
+    assert summary["cer"] == {"chars": 2, "errors": 1, "cer": 50.0}
+    assert json.loads((tmp_path / "summary.json").read_text())["cer"] == summary["cer"]
     tts = summary["tts"]
     assert tts["preparations_adopted"] == tts["warm_starts"] == 1
     assert tts["request_first_ms"]["p50"] == 90
@@ -328,6 +355,35 @@ def test_series_pools_samples_without_averaging_percentiles_or_imputing_missing_
     assert scores["over_2s"] == 1
     assert scores["asr_return_ms"]["n"] == 4
     assert scores["over_200_ms"] == 2
+    assert scores["timeout_pct"] == 50
+
+
+def test_real_series_uses_a_reference_without_question_boundaries(tmp_path, monkeypatch):
+    import sys
+
+    from benchmarks import score_tts_series as series
+
+    ref = tmp_path / "ref.txt"
+    ref.write_text("真实的连续讲话", encoding="utf-8")
+    wav = tmp_path / "sample.wav"
+    recorded = []
+
+    def evaluate(folder, manifest, *, reference, source):
+        assert manifest is None
+        assert reference == "真实的连续讲话" and source == wav
+        recorded.append(folder.name)
+        return dict(run=folder.name, confirmed_p95_ms=1600, asr_p95_ms=95, timeouts=0), []
+
+    monkeypatch.setattr(series, "evaluate", evaluate)
+    monkeypatch.setattr(series, "pooled_scores", lambda folders: {"runs": len(folders)})
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["score", str(tmp_path), "--runs", "3", "--reference", str(ref), "--source", str(wav)],
+    )
+    series.main()
+    assert recorded == ["switch-1", "switch-2", "switch-3"]
+    assert json.loads((tmp_path / "pooled.json").read_text()) == {"all": {"runs": 3}}
 
 
 def test_tts_finish_can_promote_a_preview_at_the_same_audio_offset():

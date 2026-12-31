@@ -1515,3 +1515,101 @@ test("prefetch admits one future sentence and plays responses in source order", 
   assert.deepEqual(events.filter(e => e.phase === "scheduled").map(e => e.text), ["1", "2", "3"]);
   assert.equal(p.running, false);
 });
+
+test("fast confirmed input plans before a queue builds and learns each voice separately", () => {
+  const player = new SpeechPlayer();
+  player.context = {currentTime:10};
+  const text = "计划从下周开始给大家开放新的图书馆。";
+  assert.equal(player.plan(text, "en", false, 0), undefined);
+  const quick = player.plan(text, "en", false, 6);
+  assert.equal(quick.backlogMs, 0);
+  assert.ok(quick.targetMs < 2200);
+  assert.equal(quick.unitMs, 240);
+  const job = {span:{text:"Tomorrow we will travel together.", language:"en"},
+    done:true, pending:[], played:2.1, ready:0, report:()=>{}, tempo:new Tempo()};
+  player.queue.push(job);
+  player.pump();
+  const adjusted = player.plan(text, "en", false, 6);
+  assert.ok(adjusted.unitMs > quick.unitMs);
+  assert.ok(adjusted.budget < quick.budget);
+  assert.equal(player.plan(text, "ja", false, 6).unitMs, 125);
+  assert.equal(player.speed, 1);
+  assert.equal(MAX_TEMPO, 1.9);
+  player.reset();
+  assert.equal(player.plan(text, "en", false, 6).unitMs, 240);
+});
+
+test("duration plans retain short facts and never ask for fewer than four units", () => {
+  for (const phrase of ["不要反复开关电源。", "最迟在17点前赶到。", "现在需要关闭 M4 吗？"]) {
+    assert.equal(speechPlan(phrase, "en", 6, true, 200, 7), undefined);
+  }
+  const plan = speechPlan("我们下周可以一起讨论。", "en", 7, true, 270, 8, .36);
+  assert.ok(plan.budget >= 4);
+  assert.equal(plan.targetMs, 1100);
+  assert.equal(plan.backlogMs, 7000);
+});
+
+test("a repeated boundary releases only confirmed words and carries the next separator once", async () => {
+  const mt = new LiveTranslation(()=>{}, t => "read " + t);
+  const out = [];
+  mt.spoken = mt.useDrafts = true;
+  mt.planSpeech = () => undefined;
+  mt.onCommit = c => out.push(c);
+  mt.reset("en");
+  const first = "火车将在十分钟以后到站", second = "请大家检查自己的随身物品";
+  await mt.update(first.slice(0,-2), false, "到站。请大家");
+  assert.equal(out.length, 0);
+  await mt.update(first, false, "。请大家检查");
+  assert.equal(out.length, 1);
+  assert.equal(out[0].end, first.length);
+  assert.equal(out[0].text, "read " + first + "。");
+  assert.equal(out[0].handoff, "。");
+  await mt.update(first + "，" + second, false, "。谢谢");
+  await mt.update(first + "，" + second, false, "。谢谢大家");
+  assert.equal(out[1].start, out[0].end);
+  assert.equal(out[1].end, first.length + second.length + 1);
+  assert.equal(out[1].text, "read " + second + "。");
+  const final = first + "，" + second + "。谢谢大家。";
+  await mt.update(final, true);
+  assert.equal(out[2].start, out[1].end);
+  assert.equal(out[2].end, final.length);
+  assert.equal(out[2].text, "read 谢谢大家。");
+  assert.equal(out.length, 3);
+});
+
+test("semantic release rejects unstable successors, incomplete words and unconfirmed conditions", async () => {
+  for (const [body, a, b] of [
+    ["这座图书馆已经重新开放了", "。明天", "。后天"],
+    ["这座图书馆已经重新开放了", "。", "。"],
+    ["这座图书馆已经重新开放了", "。大家", "，大家"],
+    ["如果这座图书馆重新开放了", "，我们", "，我们"],
+    ["请认真阅读上周发给大家的", "。科学", "。科学"],
+    ["接下来需要手动确认百分之", "，现在", "，现在"],
+  ]) {
+    const mt = new LiveTranslation(()=>{}, t => t), out = [];
+    mt.spoken = mt.useDrafts = true;
+    mt.planSpeech = () => undefined;
+    mt.onCommit = c => out.push(c);
+    mt.reset("en");
+    await mt.update(body, false, a);
+    await mt.update(body, false, b);
+    assert.deepEqual(out, []);
+  }
+  assert.equal(nextSpan("在新车到达之前，我们先休息。",true).span, "在新车到达之前，");
+  assert.equal(nextSpan("在新车到达之前，我们先休息。").span, "在新车到达之前，我们先休息。");
+});
+
+test("short semantic endings need a complete preceding clause and a repeated full stop", async () => {
+  const lead = "先将设备接到房间里的插座上，", end = "再按下开关";
+  for (const [prefix, mark, expected] of [[lead,"。",true],[lead,"，",false],["","。",false]]) {
+    const mt = new LiveTranslation(()=>{}, t=>t), out = [];
+    mt.spoken = mt.useDrafts = true;
+    mt.planSpeech = () => undefined;
+    mt.onCommit = c=>out.push(c);
+    mt.reset("en");
+    await mt.update(prefix);
+    await mt.update(prefix+end, false, mark+"接着");
+    await mt.update(prefix+end, false, mark+"接着测试");
+    assert.equal(out.some(x=>x.text===end+"。"),expected);
+  }
+});

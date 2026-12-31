@@ -1,6 +1,51 @@
 # M4 实测 · 识别、翻译和译文朗读
 
-在 16 GB Apple M4 上，Nano 用 CPU 合成语音，识别和翻译使用 MLX。所有延迟均来自预热后的单路实时回放。新问句组使用独立合成的普通话，其余各组复用同一段 180 秒的中文课程原声。
+在 16 GB Apple M4 上，Nano 用 CPU 合成语音，识别和翻译使用 MLX。所有延迟均来自预热后的单路实时回放。真人朗读、合成问答和课程口语使用不同的文本，不宜直接作成对比较。
+
+## 真人录音连续回放实测
+
+v0.9.0 使用同一份 180 秒中文录音连续回放三次，包含来自 6 个 B 站视频的 24 段口语。服务保持常驻，每次新开一个网页。每 200 ms 预览、每 1 秒确认，开场译为英语，第 60 秒切日语，第 120 秒切回英语，播放倍率上限维持 1.90×。三次送入识别服务的音频均与原始 PCM 一致。这里仅发布汇总结果，下面的 FLEURS 示例使用另一组录音。
+
+| 回放 | 原文确认到起播 P95 | 等待超过 2 秒 | ASR 每轮 P95 | ASR 超过 200 ms | CER |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 第一次 | 1.933 秒 | 2 / 48 | 91.0 ms | 0 / 900 | 1.875% |
+| 第二次 | 2.075 秒 | 4 / 48 | 98.2 ms | 1 / 900 | 1.875% |
+| 第三次 | 2.737 秒 | 11 / 48 | 107.1 ms | 7 / 900 | 1.875% |
+
+**只有第一次的起播 P95 低于 2 秒。** 合并 144 个样本后，最近秩 P95 为 2.438 秒。每次 49 段译音全部播完，其中末句只有收尾确认，缺少逐轮时间戳，故每次计时 48 段。计时从分句末端进入已确认原文开始，到 Web Audio 排定的起播时间为止，不含声卡与扬声器延迟。
+
+ASR 从分块预计到期到浏览器收到结果，合并 P95 为 100.2 ms，超时率为 0.296%（8 / 2700）。三次识别文本一致，对独立听写稿均有 12 / 640 个字符错误。CER 只衡量识别，抽查译文仍有遗漏限定词、术语误译等问题。第三次回放时同机有少量仓库维护操作，未隔离其影响。
+
+## 真人录音和无损音轨
+
+可以从 [FLEURS 普通话测试集](../MEDIA.md#google-fleurs)抽取 24 条真人录音。准备脚本排除前三批测试用过的篇目，只按录音长度、文字类型和篇目去重等条件抽样。每分钟八条，保留录音本身的速度和音量。浏览器和本地服务的依赖见[本地复现](#本地复现)。
+
+~~~bash
+OUT=build/real-mandarin
+.venv/bin/python -m benchmarks.prepare_tts_fleurs "$OUT" --seed 20261231
+VOX_BENCH_EXACT_INPUT=1 node benchmarks/tts_replay.cjs "$OUT/source.wav" "$OUT/run" models 2
+.venv/bin/python -m benchmarks.score_tts "$OUT/run" --reference "$OUT/reference.txt"
+.venv/bin/python -m benchmarks.render_tts "$OUT/run" "$OUT/source.wav" "$OUT/demo.mp4" \
+  --manifest "$OUT/manifest.json" --from-confirmation --lossless-tracks \
+  --credit "Google FLEURS / CC BY 4.0"
+~~~
+
+`VOX_BENCH_EXACT_INPUT=1` 接受含标准 44 字节头的单声道 16 kHz PCM16 WAV。测试端用精确表示每个采样值的浮点 WAV 传给浏览器，分别检查解码结果和实际发送的 WebSocket PCM 的 SHA-256。使用 `--lossless-tracks` 时，渲染器再次核对原声。默认音轨是做过音量平衡的混音，第二、三轨分别是实际排程的译音和 ASR 原声，均以 ALAC 保存，保留各自的原始采样数。只有混音填充到结果卡末尾。
+
+提供独立参考稿后才显示 CER。CER 使用去标点的整段终稿，保留数字写法差异。起播延迟按实际译音分句计数，未观察到逐轮确认时间的分句不计入分位数。片段编号只标识原声位置。
+
+### 连续回放同一份真人录音
+
+设置 `VOX_BENCH_RUNS` 可在一个常驻服务上连续运行多次，每次新开一个网页。默认在 60 秒和 120 秒切换目标语言，依次为英语、日语和英语。将 `OUT` 设为存有 `source.wav` 和事先确定的 `reference.txt` 的目录。运行前按下方本地复现步骤设置 `NODE_PATH`。
+
+~~~bash
+VOX_BENCH_EXACT_INPUT=1 VOX_BENCH_RUNS=3 node benchmarks/tts_replay.cjs \
+  "$OUT/source.wav" "$OUT/series" models 2
+.venv/bin/python -m benchmarks.score_tts_series "$OUT/series" --runs 3 \
+  --reference "$OUT/reference.txt" --source "$OUT/source.wav"
+~~~
+
+查看 `results.csv` 每次回放的 `confirmed_p95_ms`、`body_p95_ms`、`asr_p95_ms`、`timeout_pct` 和 `cer`。前两项分别按实际提交范围和去除句末标点的正文范围计时，采用最近秩。ASR 从分块到期到浏览器收到结果，P95 用线性插值，超过 200 ms 计超时。`pooled.json` 从所有样本重算分位数，不能替代逐次达标检查。逐句的 `speech.csv` 会记录预计可用播放时间和估计单字或单词时长。每轮的 `run.json` 保留实际原文范围和预判停顿位置。翻译、合成和语音活动随运行负载变化，保留原始记录才能复核。
 
 ## 24 组新问句
 
