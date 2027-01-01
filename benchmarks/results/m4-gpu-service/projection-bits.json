@@ -1,0 +1,211 @@
+{
+  "device": "Apple M4",
+  "mlx": "0.33.0",
+  "layers": 28,
+  "projections": [
+    "qkv",
+    "output",
+    "gate_up",
+    "down"
+  ],
+  "seed": 120701,
+  "weights": "Qwen3-ASR-0.6B-mlx-int8",
+  "reference_sha256": "05696f6c9f370cef244c56939f2affb578e4202bf34bd63644dfc1e867d65e6e",
+  "active_sha256": "b762cd1612d7ce7064e2f737ccfb8c540e944f0c4a563f057f67cf60c0622d14",
+  "shapes": [
+    [
+      1024,
+      4096
+    ],
+    [
+      1024,
+      6144
+    ],
+    [
+      2048,
+      1024
+    ],
+    [
+      3072,
+      1024
+    ]
+  ],
+  "bit_equal_projections": 3248,
+  "bit_equal_fp16_elements": 662667264,
+  "measurements": [
+    {
+      "m": 5,
+      "tile": "16x16",
+      "comparisons": 112,
+      "fp16_elements": 1720320
+    },
+    {
+      "m": 8,
+      "tile": "16x16",
+      "comparisons": 112,
+      "fp16_elements": 2752512
+    },
+    {
+      "m": 13,
+      "tile": "16x16",
+      "comparisons": 112,
+      "fp16_elements": 4472832
+    },
+    {
+      "m": 15,
+      "tile": "16x16",
+      "comparisons": 112,
+      "fp16_elements": 5160960
+    },
+    {
+      "m": 16,
+      "tile": "16x16",
+      "comparisons": 112,
+      "fp16_elements": 5505024
+    },
+    {
+      "m": 17,
+      "tile": "8x32",
+      "comparisons": 112,
+      "fp16_elements": 5849088
+    },
+    {
+      "m": 23,
+      "tile": "8x32",
+      "comparisons": 112,
+      "fp16_elements": 7913472
+    },
+    {
+      "m": 24,
+      "tile": "8x32",
+      "comparisons": 112,
+      "fp16_elements": 8257536
+    },
+    {
+      "m": 25,
+      "tile": "16x32",
+      "comparisons": 112,
+      "fp16_elements": 8601600
+    },
+    {
+      "m": 31,
+      "tile": "16x32",
+      "comparisons": 112,
+      "fp16_elements": 10665984
+    },
+    {
+      "m": 32,
+      "tile": "16x32",
+      "comparisons": 112,
+      "fp16_elements": 11010048
+    },
+    {
+      "m": 33,
+      "tile": "8x32",
+      "comparisons": 112,
+      "fp16_elements": 11354112
+    },
+    {
+      "m": 35,
+      "tile": "8x32",
+      "comparisons": 112,
+      "fp16_elements": 12042240
+    },
+    {
+      "m": 40,
+      "tile": "8x32",
+      "comparisons": 112,
+      "fp16_elements": 13762560
+    },
+    {
+      "m": 41,
+      "tile": "16x32",
+      "comparisons": 112,
+      "fp16_elements": 14106624
+    },
+    {
+      "m": 48,
+      "tile": "16x32",
+      "comparisons": 112,
+      "fp16_elements": 16515072
+    },
+    {
+      "m": 49,
+      "tile": "8x32",
+      "comparisons": 112,
+      "fp16_elements": 16859136
+    },
+    {
+      "m": 55,
+      "tile": "8x32",
+      "comparisons": 112,
+      "fp16_elements": 18923520
+    },
+    {
+      "m": 56,
+      "tile": "8x32",
+      "comparisons": 112,
+      "fp16_elements": 19267584
+    },
+    {
+      "m": 57,
+      "tile": "16x32",
+      "comparisons": 112,
+      "fp16_elements": 19611648
+    },
+    {
+      "m": 64,
+      "tile": "16x32",
+      "comparisons": 112,
+      "fp16_elements": 22020096
+    },
+    {
+      "m": 80,
+      "tile": "16x32",
+      "comparisons": 112,
+      "fp16_elements": 27525120
+    },
+    {
+      "m": 84,
+      "tile": "16x32",
+      "comparisons": 112,
+      "fp16_elements": 28901376
+    },
+    {
+      "m": 96,
+      "tile": "16x32",
+      "comparisons": 112,
+      "fp16_elements": 33030144
+    },
+    {
+      "m": 112,
+      "tile": "16x32",
+      "comparisons": 112,
+      "fp16_elements": 38535168
+    },
+    {
+      "m": 115,
+      "tile": "16x32",
+      "comparisons": 112,
+      "fp16_elements": 39567360
+    },
+    {
+      "m": 128,
+      "tile": "16x32",
+      "comparisons": 112,
+      "fp16_elements": 44040192
+    },
+    {
+      "m": 192,
+      "tile": "16x32",
+      "comparisons": 112,
+      "fp16_elements": 66060288
+    },
+    {
+      "m": 432,
+      "tile": "16x32",
+      "comparisons": 112,
+      "fp16_elements": 148635648
+    }
+  ]
+}

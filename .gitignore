@@ -12,6 +12,8 @@ dist/
 *.pcm
 *.jsonl
 /models/
+MOSS-TTS-Nano-100M-ONNX/
+MOSS-Audio-Tokenizer-Nano-ONNX/
 
 /benchmarks/data/*
 !/benchmarks/data/narration.txt

@@ -6,7 +6,7 @@ from itertools import islice
 
 import pytest
 
-from voxstreamkit.backends.moss_nano import MossNano, _segments, _ShortEndpoint
+from voxstreamkit.backends.moss_nano import MossNano, _segments, _session_options, _ShortEndpoint
 from voxstreamkit.tts import speech_service
 
 pytest.importorskip("fastapi")
@@ -27,6 +27,86 @@ class FakeSpeech:
     def stream(self, text, language, voice=None):
         yield b"\x01\x00"
         yield b"\x02\x00"
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_moss_session_options_keep_frame_graphs_prepacked(low_memory):
+    class Runtime:
+        class SessionOptions(dict):
+            enable_cpu_mem_arena = True
+            add_session_config_entry = dict.__setitem__
+
+    shared = _session_options(Runtime, 2, low_memory=low_memory, prefill=True)
+    step = _session_options(Runtime, 2, low_memory=low_memory, prefill=False)
+    for options in (shared, step):
+        assert options.enable_cpu_mem_arena is not low_memory
+        assert options.intra_op_num_threads == 2 and options.inter_op_num_threads == 1
+        assert options["session.intra_op.allow_spinning"] == "0"
+    assert shared.get("session.disable_prepacking") == ("1" if low_memory else None)
+    assert "session.disable_prepacking" not in step
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_moss_memory_mode_is_passed_to_the_builtin_backend(echo, monkeypatch, low_memory):
+    class Nano(FakeSpeech):
+        def __init__(self, path, threads, *, low_memory, reference, reference_start):
+            assert path == "local-weights" and threads == 2
+            assert reference is None and reference_start == 0
+            self.low_memory = low_memory
+
+    monkeypatch.setattr("voxstreamkit.backends.moss_nano.MossNano", Nano)
+    app = create_app(
+        loader=lambda: echo,
+        warmup=False,
+        tts_model="local-weights",
+        tts_threads=2,
+        tts_low_memory=low_memory,
+    )
+    with TestClient(app) as api:
+        assert api.get("/health").json()["tts"]["low_memory"] is low_memory
+        assert api.post(PATH, json=EN).content == b"\x01\x00\x02\x00"
+
+
+def test_low_memory_needs_the_builtin_tts_backend():
+    with pytest.raises(ValueError, match="--tts-model"):
+        create_app(tts_low_memory=True)
+    with pytest.raises(ValueError, match="--tts-model"):
+        create_app(tts_low_memory=True, tts_model="unused", tts_loader=FakeSpeech)
+
+
+def test_reference_is_configured_locally_and_cannot_be_replaced_by_a_request(echo, monkeypatch):
+    closed = []
+    with pytest.raises(ValueError, match="--tts-model"):
+        create_app(tts_reference="private.wav")
+    with pytest.raises(ValueError, match="--tts-reference"):
+        create_app(tts_model="local", tts_reference_start=1)
+
+    class Nano(FakeSpeech):
+        voices = {"reference": object(), "Ava": object()}
+        default_voice = "reference"
+
+        def __init__(self, path, threads, *, low_memory, reference, reference_start):
+            assert reference == "private.wav" and reference_start == 3.5
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr("voxstreamkit.backends.moss_nano.MossNano", Nano)
+    app = create_app(
+        loader=lambda: echo,
+        warmup=False,
+        tts_model="local",
+        tts_reference="private.wav",
+        tts_reference_start=3.5,
+    )
+    with TestClient(app) as api:
+        health = api.get("/health")
+        assert "private.wav" not in health.text
+        assert health.json()["tts"]["default_voice"] == "reference"
+        for voice in ("reference", "Ava"):
+            assert api.post(PATH, json=EN | {"voice": voice}).status_code == 200
+        assert api.post(PATH, json=EN | {"voice": "private.wav"}).status_code == 422
+    assert closed == [True]
 
 
 def test_optional_pcm_backend_and_limits(echo):
@@ -222,10 +302,13 @@ def test_short_question_sampling_is_isolated_to_the_japanese_voice():
     "moss" not in os.getenv("VOXSTREAMKIT_TEST_DEVICES", "").split(","),
     reason="requires local MOSS ONNX weights",
 )
-def test_short_utterances_finish_without_removing_the_internal_pause(monkeypatch):
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_short_utterances_finish_without_removing_the_internal_pause(monkeypatch, low_memory):
     import numpy as np
 
-    model = MossNano(os.getenv("VOXSTREAMKIT_TTS_MODEL", "models"), threads=2)
+    model = MossNano(
+        os.getenv("VOXSTREAMKIT_TTS_MODEL", "models"), threads=2, low_memory=low_memory
+    )
     for lang, text, minimum in [
         ("ja", "まだ使えますか？", 1.16),
         ("ja", "あなたはどう思いますか？", 1.84),

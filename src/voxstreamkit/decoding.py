@@ -233,7 +233,8 @@ class Decoder:
         self.backend = backend
         self.cache = backend.new_cache()
         self.cached_audio = 0
-        self.has_head = False
+        seed = getattr(backend, "seed_prompt", None)
+        self.has_head = bool(seed and seed(self.cache))
         self.encoder = EncoderCache(encoder_cache)
         self.text_kv = text_kv
         self.text_refresh = text_refresh

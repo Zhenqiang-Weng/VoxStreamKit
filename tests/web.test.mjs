@@ -6,6 +6,12 @@ import {Results, pcm16, sse, waitForOutput, wav} from "../src/voxstreamkit/web/s
 import {LiveTranslation, nextSpan} from "../src/voxstreamkit/web/translation.mjs";
 import {readPCM, SpeechPlayer, speechPlan, spokenText, targetTempo} from "../src/voxstreamkit/web/speech.mjs";
 import {MAX_TEMPO, PCMWindows, Tempo} from "../src/voxstreamkit/web/tempo.mjs";
+import {openCapture} from "../src/voxstreamkit/web/capture.mjs";
+import {constraints, dbfs, routeOutput} from "../src/voxstreamkit/web/devices.mjs";
+
+function adaptivePlayer(report) {
+  return new SpeechPlayer(report, {natural:false});
+}
 
 function begin(mode) {
   const session = new Results(mode);
@@ -109,10 +115,13 @@ test("microphone batches 128-frame blocks into 20 ms packets and flushes the tai
     context.currentFrame=i*128;
     capture.process([[new Float32Array(128).fill(.5)]]);
   }
+  context.currentFrame+=128;
+  capture.process([[]], [[new Float32Array(128)]]);
   capture.port.onmessage();
-  assert.deepEqual(output.slice(0,3).map(x=>x.pcm.length),[320,320,128]);
+  assert.deepEqual(output.slice(0,3).map(x=>x.pcm.length),[320,320,256]);
   assert.deepEqual(output.slice(0,3).map(x=>x.start),[0,.02,.04]);
   assert.equal(output[2].pcm[127],16384);
+  assert.ok(output[2].pcm.slice(128).every(v=>v===0));
   assert.equal(output[3].finished,true);
   assert.equal(capture.process([]),false);
 });
@@ -394,8 +403,7 @@ test("an open dependent clause waits for its object and TTS punctuation keeps wo
   assert.equal(spokenText("It’s 3.5, not 5…", "en"), "It's 3.5, not 5.");
   assert.equal(spokenText("なぜですか？", "ja"), "なぜですか？");
   assert.equal(spokenText("それでも、", "ja"), "それでも.");
-  assert.equal(spokenText("それでも。", "ja", true), "それでも。");
-  assert.equal(spokenText("なぜですか？", "ja", true), "なぜですか？");
+  assert.equal(spokenText("それでも。", "ja"), "それでも。");
 });
 
 test("a late response for a longer caption cannot seal a shorter speech clause", async () => {
@@ -779,7 +787,7 @@ test("overlap-add accelerates the clock without transposing a stereo tone", () =
 
 test("length planning counts each outstanding sample once without changing tempo", () => {
   const source = "我们今天一起去参观学校刚刚建成的图书馆。";
-  const p = new SpeechPlayer();
+  const p = adaptivePlayer();
   p.context = {currentTime:1};
   p.until = 1.45;
   p.speed = 1.5;
@@ -808,7 +816,7 @@ test("length planning counts each outstanding sample once without changing tempo
 });
 
 test("per-voice packet latency bounds when a short clause starts to need a budget", () => {
-  const p = new SpeechPlayer();
+  const p = adaptivePlayer();
   p.context = {currentTime:0};
   p.until = 1.76;
   const text = "我们今天一起去参观图书馆。";
@@ -880,6 +888,86 @@ test("a short question displaces a stale preview but cannot authorize speculativ
   const first = events.find(e=>e.phase==="first");
   assert.ok(first.receivedAt <= first.committed && first.at === first.committed);
   assert.equal(first.plan.budget, 10);
+});
+
+test("three identical short tails can pretranslate but only confirmed words can be spoken", async () => {
+  for (const corrected of [false, true]) {
+    const calls = [], commits = [];
+    const mt = new LiveTranslation(() => {}, (text, lang, signal) => {
+      calls.push({text, signal});
+      return text;
+    });
+    mt.spoken = mt.useDrafts = true;
+    mt.experimentalScheduling = true;
+    mt.planSpeech = () => ({budget:8});
+    mt.onCommit = span => commits.push(span);
+    mt.reset("en");
+    const stem = "我们今天一起去参观新建的", tail = "图书馆。";
+    await mt.update(stem);
+    await mt.update(stem, false, tail);
+    await mt.update(stem, false, "博物馆。");
+    for (let i = 0; i < 2; i++) await mt.update(stem, false, tail);
+    assert.equal(calls.length, 1);
+    await mt.update(stem, false, tail);
+    assert.equal(calls[1].text, stem + tail);
+    assert.equal(mt.text, stem);
+    assert.equal(commits.length, 0);
+    const actual = stem + (corrected ? "体育馆。" : tail);
+    await mt.update(actual, true);
+    assert.deepEqual(commits.map(c => c.text), [actual]);
+    assert.equal(calls.length, corrected ? 3 : 2);
+    assert.equal(calls[1].signal.aborted, corrected);
+  }
+});
+
+test("a comma wobble cannot restart a pending long-tail translation", async () => {
+  const stem = "我们计划在今天下午一起", tail = "参观新博物馆";
+  const calls = [], commits = [];
+  const mt = new LiveTranslation(() => {}, (text, lang, signal) => {
+    calls.push({text, signal});
+    return text;
+  });
+  mt.spoken = mt.useDrafts = true;
+  mt.experimentalScheduling = true;
+  mt.planSpeech = () => ({budget:8});
+  mt.onCommit = span => commits.push(span);
+  mt.reset("en");
+  await mt.update(stem);
+  for (let i = 0; i < 2; i++) await mt.update(stem, false, tail + "。");
+  assert.equal(calls[1].text, stem + tail + "。");
+  await mt.update(stem, false, tail + "，随后");
+  await mt.update(stem, false, tail + "，随后再");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].signal.aborted, false);
+  assert.equal(commits.length, 0);
+  await mt.update(stem + tail + "。", true);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(commits.map(c => c.text), [stem + tail + "。"]);
+});
+
+test("a question forecast can serve a statement only at the same actual budget", async () => {
+  const stem = "接下来我们再去看看图书馆里面", tail = "新买回来的书。";
+  for (const [experimental, budget] of [[false, 8], [true, 8], [true, 10]]) {
+    const calls = [], commits = [];
+    const mt = new LiveTranslation(() => {}, (text, lang, signal, draft, context, size) => {
+      calls.push({text, signal, size});
+      return "translated " + size;
+    });
+    mt.spoken = mt.useDrafts = true;
+    mt.experimentalScheduling = experimental;
+    mt.planSpeech = (text, lang, nextReady) => ({budget:nextReady ? 8 : budget, nextReady});
+    mt.onCommit = span => commits.push(span);
+    mt.reset("en");
+    await mt.update(stem);
+    for (let i = 0; i < 2; i++) await mt.update(stem, false, tail);
+    assert.equal(calls[1].size, 8);
+    await mt.update(stem + tail, true);
+    const reuse = experimental && budget === 8;
+    assert.equal(calls.length, reuse ? 2 : 3);
+    assert.equal(calls[1].signal.aborted, !reuse);
+    assert.deepEqual(commits[0].plan, {budget, nextReady:false});
+    assert.equal(commits[0].text, "translated " + budget);
+  }
 });
 
 test("a longer stable preview only uses its handoff budget with evidence of a question", async () => {
@@ -1119,7 +1207,7 @@ test("pressure increases tempo and the player binds only a short horizon, flushi
   assert.equal(targetTempo({...job, opening:true}, true, 0), 1.60);
   assert.ok(targetTempo(job, false, 3) > 1);
   const events = [];
-  const p = new SpeechPlayer(e => events.push(e));
+  const p = adaptivePlayer(e => events.push(e));
   p.context = {currentTime:0};
   p.schedule = b => {
     const lead = p.lead;
@@ -1237,7 +1325,7 @@ test("a language switch during the tail waits for the replacement translation", 
   let release;
   const mt = new LiveTranslation(()=>{}, (text, target) => target === "ja"
     ? new Promise(resolve => { release = resolve; }) : "Last.");
-  const p = new SpeechPlayer(), phases = [];
+  const p = adaptivePlayer(), phases = [];
   p.context = audioClock();
   p.synthesize = () => {};
   mt.spoken = true;
@@ -1260,41 +1348,86 @@ test("a language switch during the tail waits for the replacement translation", 
 });
 
 test("long opening holds a bounded reserve, including early EOF and a stalled producer", async t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
   let send;
   const block = new Uint8Array(15360).fill(12);
   t.mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
     start(controller){ send = controller; controller.enqueue(block); },
   }), {headers:{"X-Channels":"2", "X-Sample-Rate":"48000", "X-Audio-Encoding":"pcm_s16le"}}));
-  for (const mode of ["ready", "eof", "slow"]) {
-    const events = [], p = new SpeechPlayer(e => events.push(e));
+  for (const mode of ["ready", "adaptive", "jitter", "eof", "slow"]) {
+    const events = [], p = new SpeechPlayer(e => events.push(e), {natural:mode !== "adaptive"});
     const ctx = p.context = audioClock();
     p.enqueue({text:"A sufficiently long first sentence to need a reserve at startup.", start:0, language:"en"});
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(ctx.scheduled.length, 0);
     assert.ok(p.timer);
-    if (mode === "ready") for (let i = 1; i < 12; ++i) send.enqueue(block);
+    if (mode === "jitter") p.queue[0].maxPacketGap = 55;
+    if (["ready","adaptive","jitter"].includes(mode)) for (let i = 1; i < 12; ++i) send.enqueue(block);
     if (mode === "eof") send.close();
     if (mode === "slow") {
-      p.queue[0].committed -= 610;
+      now += 610;
       p.pump();
     }
     await new Promise(resolve => setImmediate(resolve));
     assert.ok(ctx.scheduled.length > 0);
     const buffered = events.filter(e => e.phase === "buffered");
     assert.equal(buffered.length, 1);
-    assert.equal(Math.round(buffered[0].reserve * 1000), mode === "ready" ? 960 : 80);
+    const reserve = {ready:640, adaptive:960, jitter:960, eof:80, slow:80};
+    if (mode === "ready") assert.equal(ctx.scheduled[0].at, 0.032);
+    assert.equal(Math.round(buffered[0].reserve * 1000), reserve[mode]);
     if (mode !== "eof") send.close();
     p.reset();
     assert.equal(p.timer, null);
   }
 });
 
+test("short natural turns start on buffered PCM, a bounded stall, or EOF", t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  for (const mode of ["first", "later", "stalled", "eof", "continuous"]) {
+    const p = new SpeechPlayer(), ctx = p.context = audioClock();
+    p.synthesize = () => {};
+    ctx.currentTime = 2;
+    if (mode !== "first") p.until = mode === "continuous" ? 2.1 : 1;
+    p.enqueue({text:"Thank you.", language:"en", start:0});
+    const head = p.queue[0];
+    const block = {frames:3840, channels:2, rate:48000, data:new DataView(new ArrayBuffer(15360))};
+    const add = () => {
+      head.pending.push(block);
+      head.ready += 0.08;
+      p.pump();
+    };
+    add();
+    if (mode !== "continuous") {
+      assert.equal(ctx.scheduled.length, 0);
+      assert.ok(p.timer);
+    }
+    if (mode === "eof") head.done = true;
+    if (mode === "stalled") {
+      now += 120;
+      ctx.currentTime += 0.12;
+    }
+    if (mode === "first" || mode === "later") {
+      if (mode === "first") add();
+      add();
+      assert.equal(ctx.scheduled.length, 0);
+      add();
+    }
+    p.pump();
+    assert.equal(ctx.scheduled[0].at, mode === "continuous" ? 2.1 : ctx.currentTime + 0.02);
+    assert.equal(p.timer, null);
+    assert.equal(p.speed, 1);
+    p.reset();
+  }
+});
+
 test("the long opening absorbs a 660 ms delivery stall without speeding through its reserve", t => {
   let now = 0;
   t.mock.method(performance, "now", () => now);
-  function replay(after, interval, opening, tick = 5) {
+  function replay(after, interval, opening, tick = 5, natural = false) {
     now = 0;
-    const p = new SpeechPlayer(), ctx = p.context = audioClock();
+    const p = natural ? new SpeechPlayer() : adaptivePlayer(), ctx = p.context = audioClock();
     p.synthesize = () => {};
     p.enqueue({text:"A long opening sentence, immediately followed by a short question.", language:"en", start:0});
     const head = p.queue[0];
@@ -1313,6 +1446,7 @@ test("the long opening absorbs a 660 ms delivery stall without speeding through 
       }
       p.pump();
       if (opening) assert.ok(p.speed <= 1.60);
+      if (natural) assert.equal(p.speed, 1);
     }
     p.reset();
     const nodes = ctx.scheduled;
@@ -1320,6 +1454,14 @@ test("the long opening absorbs a 660 ms delivery stall without speeding through 
     return Math.max(...nodes.slice(1).map((b, j) => b.at - nodes[j].at - nodes[j].buffer.duration));
   }
   for (const after of [21, 46]) assert.ok(replay(after, 55, false) > 0.4);
+  for (const after of [3, 8, 9, 12, 21, 46, 74]) {
+    for (const interval of [20, 30, 45, 55]) {
+      for (const tick of [5, 10]) {
+        assert.ok(replay(after, interval, true, tick, true) < 0.001,
+          `natural playback, stall at packet ${after}, interval ${interval} ms, timer step ${tick} ms`);
+      }
+    }
+  }
   for (const after of [3, 12, 21, 46, 74]) {
     for (const interval of [42, 48, 55, 60]) {
       for (const tick of [5, 10]) {
@@ -1331,7 +1473,7 @@ test("the long opening absorbs a 660 ms delivery stall without speeding through 
 });
 
 test("switching before the first audible frame preserves the opening reserve for the new voice", () => {
-  const p = new SpeechPlayer();
+  const p = adaptivePlayer();
   const ctx = p.context = audioClock();
   p.synthesize = () => {};
   const span = {start:42, text:"Short.", language:"en"};
@@ -1356,7 +1498,7 @@ test("switching before the first audible frame preserves the opening reserve for
 });
 
 test("target switch finishes the audible sentence and retargets a fully scheduled future sentence", async t => {
-  const p = new SpeechPlayer(), mt = new LiveTranslation(()=>{}, (text, lang) => lang + text);
+  const p = adaptivePlayer(), mt = new LiveTranslation(()=>{}, (text, lang) => lang + text);
   const ctx = p.context = audioClock();
   const requested = [], changes = [];
   t.mock.method(globalThis, "fetch", async (url, {body}) => {
@@ -1391,7 +1533,7 @@ test("target switch finishes the audible sentence and retargets a fully schedule
 });
 
 test("rapid switches preserve streaming synthesis and discard unplayed prefetch", async t => {
-  const p = new SpeechPlayer(), calls = [];
+  const p = adaptivePlayer(), calls = [];
   const ctx = p.context = audioClock();
   p.parallel = 2;
   const block = new Uint8Array(15360).fill(8);
@@ -1444,7 +1586,7 @@ test("language reset aborts queued synthesis and stops old scheduled audio", asy
 
 test("buffered audio frees the synthesis slot and drains in order as the audio clock advances", async t => {
   const events = [], order = [], calls = [];
-  const p = new SpeechPlayer(e => events.push(e));
+  const p = adaptivePlayer(e => events.push(e));
   p.context = {currentTime:0};
   p.schedule = block => {
     order.push(block.source);
@@ -1517,7 +1659,7 @@ test("prefetch admits one future sentence and plays responses in source order", 
 });
 
 test("fast confirmed input plans before a queue builds and learns each voice separately", () => {
-  const player = new SpeechPlayer();
+  const player = adaptivePlayer();
   player.context = {currentTime:10};
   const text = "计划从下周开始给大家开放新的图书馆。";
   assert.equal(player.plan(text, "en", false, 0), undefined);
@@ -1533,6 +1675,12 @@ test("fast confirmed input plans before a queue builds and learns each voice sep
   assert.ok(adjusted.unitMs > quick.unitMs);
   assert.ok(adjusted.budget < quick.budget);
   assert.equal(player.plan(text, "ja", false, 6).unitMs, 125);
+  player.voices.update({source_start:0,index:1});
+  player.voices.update({source_start:20,index:2});
+  player.queue.push({...job, span:{...job.span, speaker:1}});
+  player.pump();
+  assert.equal(player.plan(text, "en", false, 6, {start:0,end:20}).unitMs, adjusted.unitMs);
+  assert.equal(player.plan(text, "en", false, 6, {start:20,end:40}).unitMs, 240);
   assert.equal(player.speed, 1);
   assert.equal(MAX_TEMPO, 1.9);
   player.reset();
@@ -1612,4 +1760,356 @@ test("short semantic endings need a complete preceding clause and a repeated ful
     await mt.update(prefix+end, false, mark+"接着测试");
     assert.equal(out.some(x=>x.text===end+"。"),expected);
   }
+});
+
+test("speaker changes attach to source spans, even for late translations", () => {
+  const player = new SpeechPlayer();
+  player.voices.update({index:1, source_start:0, voice:"private-A"});
+  player.voices.update({index:0, source_start:21});
+  assert.equal(player.voices.mark({start:14,end:21}).speaker, 1);
+  assert.equal(player.voices.mark({start:20,end:27}).speaker, 0);
+  player.voices.update({index:2, source_start:21, voice:"private-B"});
+  const old = player.voices.mark({start:14,end:21});
+  assert.equal(old.speaker, 1);
+  assert.equal(player.voices.mark({start:20,end:27}).speaker, 2);
+  assert.equal(JSON.stringify(old).includes("private"), false);
+  player.switchLanguage();
+  assert.equal(player.voices.handles.get(1), "private-A");
+  player.reset();
+  assert.equal(player.voices.handles.size, 0);
+  assert.equal(player.voices.mark({start:21,end:30}).speaker, undefined);
+});
+
+test("normal playback preserves PCM, pauses, order, prior targets and released audio", async t => {
+  const received = [], blocks = [], reports = [];
+  const p = new SpeechPlayer(e => reports.push(e));
+  const clock = p.context = audioClock();
+  clock.resume = async () => { clock.state = "running"; };
+  clock.suspend = async () => { clock.state = "suspended"; };
+  p.parallel = 2;
+  // Half a second of low energy must be retained inside each utterance.
+  const samples = new Int16Array(48000 * 2);
+  samples.fill(1000, 0, 23040);
+  samples.fill(500, 71040);
+  const bytes = new Uint8Array(samples.buffer);
+  t.mock.method(globalThis, "fetch", async (url, {body}) => {
+    received.push(JSON.parse(body).text);
+    return pcmResponse([bytes.slice(0,7), bytes.slice(7)]);
+  });
+  const schedule = p.schedule.bind(p);
+  p.schedule = block => {
+    assert.equal(block.speed, 1);
+    blocks.push(new Uint8Array(block.data.buffer, block.data.byteOffset, block.data.byteLength));
+    return schedule(block);
+  };
+  assert.equal(p.plan("千万不能漏掉这句话中的任何一个细节。", "ja", true, 9), undefined);
+  await p.pause(true);
+  p.enqueue({text:"The whole first sentence.", language:"en", start:0, end:9, speaker:1});
+  p.enqueue({text:"The whole second sentence.", language:"en", start:9, end:19, speaker:1});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(p.nodes.size, 0);
+  assert.ok(p.playback.buffered >= 1 && p.playback.count === 2);
+  assert.equal(p.switchLanguage().keepQueue, true);
+  p.enqueue({text:"次の文です。", language:"ja", start:19, end:29, speaker:1});
+  assert.equal(p.queue.length, 3);
+  await p.pause(false);
+  for (let i = 0; i < 50 && p.queue.length; i++) {
+    await new Promise(resolve => setImmediate(resolve));
+    clock.currentTime += 0.10;
+    p.pump();
+  }
+  assert.equal(p.queue.length, 0);
+  assert.deepEqual(received, ["The whole first sentence.", "The whole second sentence.", "次の文です。"]);
+  assert.deepEqual(Buffer.concat(blocks), Buffer.concat([bytes, bytes, bytes]));
+  const drained = reports.filter(e => e.phase === "drained");
+  assert.deepEqual(drained.map(e => e.start), [0,9,19]);
+  assert.ok(drained.every(e => e.trimmed === 0 && Math.abs(e.silence - 0.5) < 1e-4));
+  for (const node of clock.scheduled) node.onended();
+  assert.equal(p.nodes.size + p.onClock.size, 0);
+  p.reset();
+});
+
+test("a paused FIFO can outlive a voice handle without losing or replaying a phrase", async t => {
+  const events = [], requests = [];
+  const p = new SpeechPlayer(e=>events.push(e.phase));
+  const clock = p.context = audioClock();
+  p.voices.update({index:1, source_start:0, voice:"expired"});
+  t.mock.method(globalThis, "fetch", async (_,options) => {
+    const {voice,text} = JSON.parse(options.body);
+    requests.push([voice, text]);
+    if (voice) return Response.json({detail:"Unknown voice"}, {status:422});
+    return pcmResponse([new Uint8Array(16000).fill(42)]);
+  });
+  const span = {language:"en", text:"First phrase.", speaker:1, start:0, end:4};
+  p.enqueue(span);
+  p.enqueue({...span, text:"Second phrase.", start:4, end:8});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests, [
+    ["expired","First phrase."], [undefined,"First phrase."], [undefined,"Second phrase."],
+  ]);
+  assert.equal(events.filter(x=>x==="fallback").length, 1);
+  assert.equal(events.filter(x=>x==="scheduled").length, 2);
+  assert.equal(p.durations.predict(span).n, 0);
+  for (const node of clock.scheduled) node.onended();
+  assert.equal(p.busy, false);
+});
+
+test("duration and quiet time are private to the speaker, language and session", () => {
+  const p = new SpeechPlayer();
+  const s = {language:"ja", speaker:1, text:"こんにちは、皆さん。"};
+  const first = p.durations.predict(s);
+  p.durations.observe(s, 5, 1.4);
+  const second = p.durations.predict(s);
+  assert.ok(second.seconds > first.seconds && second.pause > first.pause && second.n === 1);
+  assert.equal(p.durations.predict({...s, speaker:2}).n, 0);
+  assert.equal(p.durations.predict({...s, language:"en"}).n, 0);
+  assert.equal(p.switchLanguage().keepQueue, true);
+  assert.equal(p.durations.predict(s).n, 1);
+  p.reset();
+  assert.deepEqual(p.durations.predict(s), first);
+});
+
+test("switching to full speech refreshes an open draft and never repeats a committed sentence", async () => {
+  const spoken = [], ranges = [];
+  const mt = new LiveTranslation(()=>{}, async text=>text);
+  mt.spoken = true;
+  mt.fullSpeech = false;
+  mt.planSpeech = (text, language, ready, pace, range) => { ranges.push(range); };
+  mt.onCommit = span => spoken.push(span.text);
+  await mt.reset("en");
+  const text = "你好。嗯，我们现在开始";
+  await mt.update(text);
+  assert.equal(mt.spans.at(-1).replies.get("en").text, "我们现在开始");
+  await mt.setFullSpeech(true);
+  await mt.update(text, false, "", true);
+  assert.deepEqual(spoken, ["你好。", "嗯，我们现在开始"]);
+  assert.deepEqual(ranges[0], {start:0,end:3});
+});
+
+test("a silence endpoint commits even one unpunctuated character without finalizing the session", async () => {
+  const spoken = [], requests = [];
+  const mt = new LiveTranslation(()=>{}, (text, target, signal, draft, context, budget) => {
+    requests.push({text, budget});
+    return "say " + text;
+  });
+  mt.spoken = mt.fullSpeech = mt.useDrafts = true;
+  mt.planSpeech = () => undefined;
+  mt.onCommit = span => spoken.push(span);
+  await mt.reset("en");
+  await mt.update("好");
+  assert.equal(spoken.length, 0);
+  await mt.update("好", false, "", true);
+  await mt.update("好", false, "", true);
+  await mt.update("好啊，我再说一遍", false, "", true);
+  await mt.update("好啊，我再说一遍", true);
+  assert.deepEqual(spoken.map(x => x.text), ["say 好", "say 啊，我再说一遍"]);
+  assert.deepEqual(spoken.map(x => x.start), [0, 1]);
+  assert.ok(requests.every(x => x.budget === undefined));
+});
+
+test("after silence the confirmation clock resets while timestamps stay continuous", () => {
+  const s = begin("mic");
+  s.update({...update(800,""), idle:true, turn_ms:0}, 1820);
+  s.update({...update(1000,"你"), turn_ms:200}, 2040);
+  s.update({...update(1800,"你好","你"), turn_ms:1000}, 2840);
+  assert.deepEqual(s.rounds.map(r=>[r.end,r.phase]), [[1000,"预览"], [1800,"确认检查"]]);
+});
+
+test("idle acknowledgements release input timestamps but add no inference rounds", () => {
+  const s = begin("mic");
+  for (let i=1;i<=600;i++) {
+    s.packet(quiet, 20*i, 20*i);
+    s.update({type:"partial", segment:0, end_ms:i*20, idle:true}, 20*i+1);
+  }
+  assert.equal(s.rounds.length, 0);
+  assert.equal(s.sent.size, 0);
+  assert.equal(s.confirmed, "");
+});
+
+test("capture and echo adapters can be replaced independently, including a late reference", async () => {
+  const resources = [];
+  const context = {createMediaStreamSource(stream) {
+    assert.equal(stream.name, "speaker");
+    return node("reference");
+  }};
+  const node = id => ({context, id, connect(){}, disconnect(){resources.push(id);}});
+  let listener;
+  const playback = {watchOutput(f) { listener=f; return ()=>{listener=null;}; }};
+  const control = new AbortController();
+  const refs = [];
+  const pipeline = await openCapture({context, signal:control.signal, playback,
+    pickup:({settings})=>{
+      assert.equal(settings.echo, false);
+      return {node:node("mic"), close:()=>resources.push("release mic")};
+    },
+    echo:({input, reference})=>{
+      assert.equal(input.id,"mic");
+      reference(n=>refs.push(n?.id));
+      return {node:node("clean"), close:()=>resources.push("release echo")};
+    },
+  });
+  assert.equal(pipeline.node.id,"clean");
+  listener({name:"speaker"});
+  listener(null);
+  assert.deepEqual(refs, ["reference",undefined]);
+  control.abort();
+  pipeline.close();
+  assert.equal(listener,null);
+  assert.deepEqual(resources, ["reference","clean","release echo","mic","release mic"]);
+});
+
+test("native echo setting, opt out, failed adapters and late permission release the device", async () => {
+  const context = {};
+  const controller = new AbortController(), signal = controller.signal;
+  const seen = [];
+  let closed = 0;
+  function pickup({settings}) {
+    seen.push(settings.echo);
+    return {node:{context,connect(){},disconnect(){}}, close:()=>closed++};
+  }
+  const opts = {signal,context,pickup};
+  (await openCapture(opts)).close();
+  (await openCapture({...opts, settings:{echo:false}, echo:()=>assert.fail()})).close();
+  await assert.rejects(openCapture({...opts, echo:()=>{throw new Error("invalid pipeline");}}));
+  let finish;
+  const pending = openCapture({...opts, pickup:settings=>new Promise(resolve=>{
+    finish=()=>resolve(pickup(settings));
+  })});
+  controller.abort();
+  finish();
+  await assert.rejects(pending, {name:"AbortError"});
+  assert.equal(closed,4);
+  assert.deepEqual(seen,[true,false,false,true]);
+});
+
+test("output reference exists only while subscribed and is detached on disable", () => {
+  const p = new SpeechPlayer();
+  let stops = 0, connections=0;
+  p.context = {close:async()=>{}, createMediaStreamDestination:()=>({
+    stream:{getTracks:()=>[{stop:()=>stops++}]}
+  })};
+  p.output = {connect:()=>connections++, disconnect:()=>connections--};
+  const ref = [];
+  const release = p.watchOutput(x=>ref.push(x));
+  const second = p.watchOutput(()=>{});
+  assert.equal(connections,1);
+  second();
+  p.disable();
+  assert.equal(ref.at(-1),null);
+  release();
+  assert.equal(stops,1);
+  assert.equal(connections,0);
+});
+
+test("audio devices use explicit user selections and fail on an unavailable output", async () => {
+  assert.deepEqual(constraints({deviceId:"usb",echo:false,denoise:true,gain:false}),{
+    audio:{deviceId:{exact:"usb"},channelCount:1,echoCancellation:false,noiseSuppression:true,autoGainControl:false}
+  });
+  assert.equal(dbfs(0.1),-20);
+  assert.equal(dbfs(0),-100);
+  await routeOutput({}, "");
+  await assert.rejects(routeOutput({}, "headphones"));
+  const changes = [];
+  await routeOutput({sinkId:"external",setSinkId:async id=>changes.push(id)}, "");
+  assert.deepEqual(changes,[""]);
+});
+
+test("changing playout policy only affects the next submission and speed returns to 1x", async t => {
+  const p = new SpeechPlayer();
+  const ctx = p.context = audioClock();
+  p.parallel = 2;
+  const speeds = [];
+  const enqueueBlock = p.schedule.bind(p);
+  p.schedule = b => {
+    speeds.push([b.source,b.speed]);
+    return enqueueBlock(b);
+  };
+  const bytes = new Uint8Array(new Int16Array(48000*2).fill(512).buffer);
+  t.mock.method(globalThis, "fetch", async () => pcmResponse([bytes]));
+  const phrase = {text:"The meeting was postponed until next Thursday afternoon.",language:"en"};
+  p.enqueue({...phrase,start:0,end:15});
+  p.setNatural(false);
+  assert.ok(p.plan("如果入场证件过期，请及时更换。","ja",true,8));
+  p.enqueue({...phrase,start:15,end:32});
+  p.setNatural(true);
+  p.enqueue({...phrase,start:32,end:61});
+  assert.deepEqual(p.queue.map(j=>j.natural),[true,false,true]);
+  assert.equal(p.plan("如果入场证件过期，请及时更换。","ja",true,8),undefined);
+  for (let i=0;i<55 && p.queue.length;i++) {
+    await new Promise(resolve=>setImmediate(resolve));
+    ctx.currentTime+=.11;
+    p.pump();
+  }
+  assert.deepEqual([...new Set(speeds.map(([source])=>source))],[0,15,32]);
+  assert.ok(speeds.filter(([source])=>source!==15).every(([,v])=>v===1));
+  assert.ok(speeds.some(([source,v])=>source===15 && v>1));
+  p.reset();
+});
+
+
+test("a short answer during silence only reuses an exact private translation", async () => {
+  const calls = [], spoken = [], prepared = [], events = [];
+  const mt = new LiveTranslation(() => {}, text => { calls.push(text); return "en " + text; });
+  mt.spoken = mt.fullSpeech = mt.useDrafts = mt.experimentalScheduling = true;
+  mt.onPrepare = s => prepared.push(s.text);
+  mt.onCommit = s => spoken.push(s.text);
+  mt.onForecast = event => events.push(event);
+  mt.reset("en");
+  const start = "明天的", tail = "会议几点开始？";
+  for (const quiet of [0, 180, 300]) await mt.update(start, false, tail, false, quiet);
+  assert.deepEqual(calls, []);
+  for (const quiet of [500, 700, 900]) await mt.update(start, false, tail, false, quiet);
+  assert.deepEqual(calls, [start + tail]);
+  assert.deepEqual(spoken, []);
+  assert.deepEqual(prepared, []);
+  assert.equal(mt.text, "");
+  await mt.update(start + tail, false, "", true);
+  assert.deepEqual(events, ["start", "hit"]);
+  assert.deepEqual(calls, [start + tail]);
+  assert.deepEqual(spoken, ["en " + start + tail]);
+});
+
+test("short-answer predictions require a pause, natural playback and a stable preview", async () => {
+  for (const option of ["fullSpeech", "experimentalScheduling", "busy", "enabled"]) {
+    const calls = [], spoken = [], aborted = [];
+    const mt = new LiveTranslation(() => {}, (text, target, signal) => {
+      calls.push(text);
+      signal.addEventListener("abort", () => aborted.push(text));
+      return text;
+    });
+    mt.spoken = mt.useDrafts = true;
+    mt.fullSpeech = option !== "fullSpeech";
+    mt.experimentalScheduling = option !== "experimentalScheduling";
+    mt.speechBusy = () => option === "busy";
+    mt.onCommit = s => spoken.push(s.text);
+    mt.reset("en");
+    const start = "明天上午", tail = "九点在二楼开会。";
+    await mt.update(start);
+    calls.length = 0;
+    for (const p of [tail, "九点，在二楼开会。", tail, tail]) {
+      await mt.update(start, false, p, false, 500);
+    }
+    assert.deepEqual(calls, []);
+    await mt.update(start, false, tail, false, 700);
+    const expected = option === "enabled" ? [start + tail] : [];
+    assert.deepEqual(calls, expected);
+    await mt.update(start, false, "十点在二楼开会。", false, 900);
+    assert.deepEqual(aborted, expected);
+    assert.deepEqual(spoken, []);
+    await mt.update(start + "十点在二楼开会。", false, "", true);
+    assert.deepEqual(spoken, [start + "十点在二楼开会。"]);
+  }
+});
+
+test("pause duration follows audio samples and resets on speech", () => {
+  const r = new Results("mic");
+  const frame = new Int16Array(320);
+  r.packet(frame, 0, 0);
+  assert.equal(r.quietMs, 0);
+  r.packet(frame.fill(1000), 0, 0);
+  frame.fill(0);
+  for (let i = 0; i < 16; i++) r.packet(frame, 0, 0);
+  assert.equal(r.quietMs, 320);
+  r.packet(frame.fill(1000), 0, 0);
+  assert.equal(r.quietMs, 0);
 });

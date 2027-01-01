@@ -47,12 +47,18 @@ class StreamConfig:
     zh_numbers: bool = False
     text_alignment: str = "lexical"
     fast_rollover: bool = False
+    silence_ms: int = 0
+    silence_db: int = -48
 
     @property
     def review_enabled(self):
         return self.adaptive_rollback or self.beam_size > 1
 
     def __post_init__(self):
+        if self.silence_ms != 0 and not 400 <= self.silence_ms <= 10000:
+            raise ValueError("silence_ms must be 0 or 400..10000")
+        if not -80 <= self.silence_db <= -20:
+            raise ValueError("silence_db must be -80..-20")
         if self.preview_cache and (
             self.commit_policy != "rollback"
             or self.fusion_rounds
@@ -165,6 +171,9 @@ class Event:
     context_tokens: int = 0
     revision: Revision | None = None
     handoff: Handoff | None = None
+    endpoint: bool = False
+    idle: bool = False
+    turn_ms: float | None = None
 
 
 class Stream:
@@ -195,6 +204,7 @@ class Stream:
         self._active = 0
         self._filled = 0
         self._total = 0
+        self._turn_start = 0
         self._segment = 0
         self._closed = False
         self._prefix: Ids = ()
@@ -202,6 +212,9 @@ class Stream:
         self._last: Event | None = None
         self._previews: deque[Ids] = deque(maxlen=3)
         self._rollover_draft: Ids = ()
+        self._silence = 0
+        self._release = config.silence_ms * SAMPLE_RATE // 1000
+        self._power = 10 ** (config.silence_db / 10)
 
     @property
     def rollover_due(self) -> bool:
@@ -282,9 +295,48 @@ class Stream:
             self._active += count
             samples = samples[count:]
             if self._filled % self._chunk == 0:
+                if self._release:
+                    block = self._window[self._filled - self._chunk : self._filled]
+                    if self._quiet_input(block):
+                        events.append(self._idle_event())
+                        continue
                 final = not self._keep and self._active == self._capacity
-                events.append((yield from self._infer(final=final)))
+                endpoint = bool(self._release and self._silence >= self._release)
+                event = yield from self._infer(final=final or endpoint)
+                events.append(replace(event, endpoint=True) if endpoint else event)
         return [self._display(event) for event in events]
+
+    def _quiet_input(self, block: np.ndarray) -> bool:
+        """Detect a trailing pause on the PCM clock, independent of transport jitter."""
+        # Use a lower threshold to release a turn than to start one. A single
+        # voiced frame at the end of a chunk cancels the pending release.
+        idle = self._decoder is None
+        threshold = self._power if idle else self._power * 0.25
+        frame = SAMPLE_RATE // 50
+        for start in range(0, len(block), frame):
+            x = block[start : start + frame]
+            if np.dot(x, x) >= threshold * len(x):
+                idle = False
+                threshold = self._power * 0.25
+                self._silence = 0
+            else:
+                self._silence += len(x)
+        return idle
+
+    def _idle_event(self) -> Event:
+        # Acknowledge silence without model work or a phantom text segment.
+        self._filled = self._active = self._silence = 0
+        return Event(
+            self._segment,
+            self._total * 1000 / SAMPLE_RATE,
+            "",
+            "",
+            False,
+            None,
+            (),
+            idle=True,
+            turn_ms=0,
+        )
 
     def finish(self) -> list[Event]:
         """Drain once. Optional rescoring may run a competing suffix even on a full chunk."""
@@ -294,6 +346,9 @@ class Stream:
         if self._closed:
             return []
         self._closed = True
+        if self._release and self._filled and self._decoder is None:
+            if self._quiet_input(self._window[: self._filled]):
+                return [self._idle_event()]
         if self._filled % self._chunk or (self._decoder and self._decoder.approximate):
             return [self._display((yield from self._infer(final=True)))]
         if self._last is None or self._last.final:
@@ -399,6 +454,11 @@ class Stream:
         seal = final or self._filled == self._window.size
         prefix = self._prefix
         if self._decoder is None:
+            # Start the confirmation clock with the encoder. After 800 ms
+            # of idle input an absolute 1 s boundary would cache all seven
+            # padded positions at 200 ms, leaving no new query at 400 ms.
+            if self._release or self.config.preview_cache:
+                self._turn_start = self._total - self._filled
             scorer = None
             if self.config.rescore or self._words:
                 scorer = TailScorer(
@@ -433,7 +493,8 @@ class Stream:
         ):
             draft = last.token_ids[len(prefix) : len(prefix) + self.config.draft_tokens]
         review = None
-        confirm = final or self._total % self._commit == 0
+        turn_samples = self._total - self._turn_start
+        confirm = final or turn_samples % self._commit == 0
         if self.config.review_enabled and confirm:
             review = LocalReview(
                 self.config.beam_size,
@@ -470,7 +531,7 @@ class Stream:
         text = self.backend.decode(ids[self._hidden :]).rstrip("\ufffd")
         if final:
             cut = len(ids)
-        elif self._total % self._commit:
+        elif not confirm:
             # Preview only. Do not condition the next update on this hypothesis.
             cut = len(prefix)
         else:
@@ -547,6 +608,9 @@ class Stream:
             ids,
             self._hidden,
             revision,
+            turn_ms=turn_samples * 1000 / SAMPLE_RATE
+            if self._release or self._turn_start
+            else None,
         )
         if seal:
             self._filled = 0
@@ -555,4 +619,7 @@ class Stream:
             self._segment += 1
             self._active = 0
             self._prefix = ()
+            self._hidden = self._silence = 0
+            self._boundaries = Boundaries(self._keep)
+            self._rollover_draft = ()
         return self._last

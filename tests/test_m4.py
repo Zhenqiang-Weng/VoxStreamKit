@@ -106,6 +106,38 @@ def test_compact_projections_share_interleaved_buffers_for_all_row_counts(k):
     "mlx-tiles" not in os.getenv("VOXSTREAMKIT_TEST_DEVICES", "").split(","),
     reason="Requires the opt-in M4 Metal runtime",
 )
+@pytest.mark.parametrize("k", [1024, 2048, 3072])
+def test_native_wide_tiles_preserve_narrow_tile_reduction(k):
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    from voxstreamkit.backends.mlx_tiles import _MATMUL, _matmul, interleave
+
+    mx.random.seed(201)
+    n = 96
+    layer = nn.QuantizedLinear(k, n, bias=False, group_size=64, bits=8)
+    w = mx.random.normal((n, k), dtype=mx.float16)
+    layer.weight, layer.scales, layer.biases = mx.quantize(w, group_size=64, bits=8)
+    buffers = interleave(layer)
+    for m in (5, 7, 8, 9, 16, 17, 24, 25, 32, 33, 40, 41, 49, 56, 57, 91, 128, 433):
+        x = mx.random.normal((1, m, k), dtype=mx.float16)
+        expected = _matmul(x, buffers, k, n)
+        for tm in (1, 2):
+            actual = _MATMUL(
+                inputs=[x, *buffers],
+                grid=(n, (m + 8 * tm - 1) // (8 * tm), 1),
+                threadgroup=(32, 1, 1),
+                template=[("K", k), ("N", n), ("TM", tm), ("TN", 2)],
+                output_shapes=[(m, n)],
+                output_dtypes=[mx.float16],
+            )[0]
+            assert mx.array_equal(expected[0], actual).item()
+
+
+@pytest.mark.skipif(
+    "mlx-tiles" not in os.getenv("VOXSTREAMKIT_TEST_DEVICES", "").split(","),
+    reason="Requires the opt-in M4 Metal runtime",
+)
 def test_tiled_matmul_groups_tails_and_native_fallback():
     import mlx.core as mx
     import mlx.nn as nn
@@ -254,3 +286,79 @@ def test_translation_verifies_draft_and_rewinds_the_rejected_suffix():
     assert decoder.generate(prompt, expected, {0}, lambda: True) is None
     with pytest.raises(RuntimeError, match="budget"):
         decoder.generate(prompt, expected, {0}, lambda: False, limit=4)
+
+
+@pytest.mark.skipif(
+    "mlx-translation" not in os.getenv("VOXSTREAMKIT_TEST_DEVICES", "").split(","),
+    reason="Requires the opt-in M4 translation runtime",
+)
+def test_local_translation_rewinds_pipeline_and_blocks_only_the_rejected_id():
+    import mlx.core as mx
+    from mlx_lm.models.cache import KVCache
+
+    from voxstreamkit.backends.mlx_translation import M4Translator
+
+    decoder = M4Translator.__new__(M4Translator)
+    seen = []
+
+    def step(tokens, cache, *, reject):
+        seen.append((tokens.item(), reject, [kv.offset for kv in cache]))
+        for kv in cache:
+            kv.offset += 1
+        return mx.array([tokens.item() + 2])
+
+    decoder.step = step
+    prompt = 28
+    answer = [11, 12, 13, 14]
+    layers = [KVCache(), KVCache()]
+    for kv in layers:
+        kv.offset = prompt + len(answer) + 1  # EOS already stepped into the cache.
+    result = decoder.repair(
+        layers,
+        prompt,
+        answer,
+        2,
+        {0},
+        lambda: False,
+        lambda ids: "repaired" if ids == [14, 16] else "",
+    )
+    assert result == "repaired"
+    assert seen == [(12, 13, [29, 29]), (14, None, [30, 30])]
+    assert decoder.repair(layers, prompt, answer, 2, {0}, lambda: False, str) == ""
+    assert len(seen) == 2  # The consumed trace no longer covers the old output.
+    for kv in layers:
+        kv.offset = prompt + len(answer)
+    assert decoder.repair(layers, prompt, answer, 1, {0}, lambda: True, str) is None
+    assert len(seen) == 2
+    for kv in layers:
+        kv.offset = prompt + len(answer)
+    assert decoder.repair(layers, prompt, answer, 1, {0}, lambda: False, lambda _: "") == ""
+    assert len(seen) == 10
+
+    def verify(tokens, cache, *, reject):
+        block = tokens.tolist()
+        seen.append((block, reject, [kv.offset for kv in cache]))
+        for kv in cache:
+            kv.offset += len(block)
+        return mx.array([t + 2 for t in block])
+
+    decoder.step = verify
+    for kv in layers:
+        kv.offset = prompt + len(answer) + 1
+    assert decoder.repair(layers, prompt, answer, 0, {0}, lambda: False, str) == ""
+    result = decoder.repair(
+        layers,
+        prompt,
+        answer,
+        0,
+        {0},
+        lambda: False,
+        lambda ids: "ok" if ids == [22, 24, 26] else "",
+        prompt_token=20,
+        draft=[22, 99, 13, 12, 11, 10, 9],
+    )
+    assert result == "ok"
+    assert seen[10:] == [
+        ([20, 22, 99, 13, 12, 11], 11, [27, 27]),
+        ([24], None, [29, 29]),
+    ]

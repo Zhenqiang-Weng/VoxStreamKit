@@ -219,6 +219,11 @@ class Replay:
         )
         self.frames = math.ceil((self.completed + 800) * FPS / 1000)
         self.base = backdrop()
+        self.voices = r.get("speakers", [])
+        if self.voices:
+            draw = ImageDraw.Draw(self.base)
+            draw.rounded_rectangle((798, 42, 995, 90), radius=24, fill="#352C26")
+            label(draw, 896, 66, "AI 合成译音", 23, APRICOT, "bold", "mm")
         self.switches = [(x["at"] - r["start"], x["target"]) for x in r["switches"]]
         self.arrivals = [a["at"] - r["start"] for a in r["rounds"]]
         # Some traces only have a boolean done event. Do not reveal the
@@ -231,11 +236,14 @@ class Replay:
         with (folder / "speech.csv").open(encoding="utf-8-sig") as f:
             rows = list(csv.DictReader(f))
         self.clips = []
+        self.spoken_by = {}
         self.prepared = {}
         for row, c in zip(rows, r["commits"], strict=True):
             assert int(row["source_start"]) == c["start"]
             if row.get("started_playback") != "1":
                 continue
+            if row.get("live_voice") == "1":
+                self.spoken_by[c["start"]] = int(row["speaker"])
             early = float(row.get("pcm_ready_before_commit_ms") or 0)
             if early > 0:
                 self.prepared[c["start"]] = early
@@ -272,12 +280,28 @@ class Replay:
         if not phase and ms >= self.final_at:
             phase = "正在完成翻译" if ms < self.translated else "正在播完译文"
         clip = max(0, bisect.bisect_right(self.label_times, ms) - 1)
-        key = (idx, j, switch, playing, ready, phase, clip)
+        turn = next((e for e in reversed(self.voices) if e["at"] - self.run["start"] <= ms), None)
+        speaker = turn["index"] if turn else 0
+        key = (idx, j, switch, playing, ready, phase, clip, speaker)
         if self.cached != key:
             self.current = self.draw(idx, j, active, playing, target, phase, ready)
+            if self.voices:
+                draw = ImageDraw.Draw(self.current)
+                status = f"说话人 {speaker:02d}" if speaker else "采集音色中"
+                if ms >= self.duration:
+                    status = "输入已结束"
+                draw.rounded_rectangle((339, 162, 490, 205), radius=20, fill="#1B3136")
+                label(draw, 415, 184, status, 20, MINT, "bold", "mm")
             if self.labels:
                 label(
-                    ImageDraw.Draw(self.current), 600, 184, self.labels[clip], 21, MINT, "cn", "mm"
+                    ImageDraw.Draw(self.current),
+                    696 if self.voices else 600,
+                    184,
+                    self.labels[clip],
+                    21,
+                    MINT,
+                    "cn",
+                    "mm",
                 )
             self.cached = key
         image = self.current.copy()
@@ -321,11 +345,16 @@ class Replay:
         label(d, 245, 454, LANG[spoken], 22, MUTED)
         if active:
             _, _, c, _ = self.clips[j]
+            if self.voices:
+                voice = self.spoken_by.get(c["start"])
+                voice_label = f"说话人 {voice:02d}" if voice else "预设音色"
+                d.rounded_rectangle((339, 432, 490, 475), radius=20, fill="#352C26")
+                label(d, 415, 454, voice_label, 20, APRICOT, "bold", "mm")
             name = "正在播放" if playing else "已播放"
             if plan := c.get("plan"):
                 unit = "字" if spoken in ("zh", "ja", "ko") else "词"
                 name = f"精简目标 {plan['budget']} {unit}   ·   " + name
-            if early := self.prepared.get(c["start"]):
+            if (early := self.prepared.get(c["start"])) and not self.voices:
                 name = f"首包提前 {early:.0f} ms   ·   " + name
             label(d, 1074, 454, name, 21, APRICOT if playing else MUTED, "cn", "rm")
             caption(d, c["text"], c["language"])
@@ -379,6 +408,18 @@ class Replay:
         d = ImageDraw.Draw(image)
         label(d, 1530, 65, "测试结果", 26, MINT, "bold", "rm")
         title = "三分钟同传回放" if self.duration == 180000 else "同传回放"
+        if self.voices:
+            title = f"自动跟随 {len(set(self.spoken_by.values()))} 位说话人"
+            label(
+                d,
+                1530,
+                302,
+                f"使用原声音色  {len(self.spoken_by)} / {len(self.clips)} 句",
+                25,
+                APRICOT,
+                "cn",
+                "rm",
+            )
         label(d, 70, 229, title, 56, WHITE, "bold")
         route = " → ".join([LANG[self.initial], *(LANG[lang] for _, lang in self.switches)])
         label(

@@ -15,6 +15,31 @@ def pcm(c):
     return np.full(3200, ord(c), dtype=np.int16)
 
 
+def test_ring_confirmation_priority_uses_the_same_clock_as_the_encoder(echo):
+    echo.m4_ring = True
+
+    async def run():
+        async with DynamicBatcher(
+            lambda: echo, CONFIG, warmup=False, latency_guard="adaptive"
+        ) as engine:
+            mic = engine.open(silence_ms=1000)
+            silence = np.zeros(3200, dtype=np.int16)
+            voice = np.full(3200, 1024, dtype=np.int16)
+            for _ in range(4):
+                (ack,) = await mic.feed(silence)
+                assert ack.idle and not mic.next_confirm
+            for i in range(5):
+                (event,) = await mic.feed(voice)
+                assert event.turn_ms == (i + 1) * 200
+                assert mic.next_confirm == (i == 3)
+            for _ in range(5):
+                (event,) = await mic.feed(silence)
+            assert event.endpoint and not mic.next_confirm
+            await mic.finish()
+
+    asyncio.run(run())
+
+
 def test_gpu_activity_covers_asr_dispatch_and_releases_after_the_last_step(echo):
     from time import perf_counter
 

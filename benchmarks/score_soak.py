@@ -19,7 +19,8 @@ def rows(path):
         if text in ("True", "False"):
             return text == "True"
         try:
-            return float(text) if "." in text else int(text)
+            # Sub-microsecond residuals can be serialized as "3e-05".
+            return float(text) if "." in text or "e" in text.lower() else int(text)
         except ValueError:
             return text
 

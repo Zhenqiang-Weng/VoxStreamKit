@@ -256,3 +256,43 @@ td:first-child,th:first-child { text-align:left }
 @media(prefers-reduced-motion:reduce) {
   * { animation:none!important; transition:none!important }
 }
+
+#sound { width:min(448px,94vw) }
+#sound fieldset { min-width:0; padding:0; margin:0; border:none }
+#sound legend,#sound label { font-weight:550; padding:0 }
+#sound hr { border:0; border-top:1px solid var(--line); margin:17px 0 }
+#sound :is(.device-row,.filters,.level-row,.volume-row),#playback { display:flex; gap:10px; align-items:center }
+#sound .device-row { margin:8px 0 }
+#sound .device-row select { margin:0; min-width:0; text-overflow:ellipsis }
+#sound .device-row button { min-width:104px; padding:0 10px; height:40px; color:var(--accent) }
+#sound .level-row,#sound .volume-row { margin:14px 0; font-size:13px }
+#sound output,#inputLevel { font-variant-numeric:tabular-nums; white-space:nowrap }
+#sound output { font-size:12px; color:var(--muted); min-width:5.5em; text-align:right }
+#sound :is(meter,input[type=range]) { flex:1; min-width:0; height:14px; margin:0 }
+#sound input { accent-color:var(--violet) }
+#sound .filters { flex-wrap:wrap; gap:8px 18px }
+#sound :is(.volume-row,.filters) label { display:flex; align-items:center; font-size:13px; font-weight:500; gap:5px; margin:0 }
+#sound .filters input { width:15px; height:15px; margin:0 }
+#soundInfo[data-error] { color:#b13645 }
+#inputLevel { color:#b7e7dc; letter-spacing:0; font-size:12px }
+#playback { margin:10px 0 0; background:#f4f2ff; padding:5px 9px; border-radius:8px; font-size:12px; color:#5a5481; font-variant-numeric:tabular-nums }
+#playMode { width:auto; max-width:132px; height:27px; padding:0 4px; margin:0; font-size:12px; color:#5840c6; font-weight:600; border:1px solid #e1dbfe; cursor:pointer }
+#queueStatus { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1 }
+#pauseSpeech { font-size:13px; padding:3px; font-weight:550; color:#5741c9 }
+@media(max-width:960px) {
+  #soundSettings span { display:none }
+  #soundSettings { padding-inline:9px }
+}
+@media(max-width:580px) {
+  #settings span { display:none }
+  #settings,#soundSettings { padding:0 7px }
+  .bilingual #translationPanel:has(#playback:not([hidden])) { height:274px }
+  #playback { gap:6px; flex-wrap:wrap }
+  #queueStatus { flex-basis:100%; order:3 }
+  #pauseSpeech { margin-left:auto }
+}
+@media(max-width:400px) {
+  .heading:has(#language:not([hidden])) .page-tools { grid-row:auto; grid-column:1 / -1; margin:8px 0 0 }
+  .heading .language { flex:1 }
+  .heading .language #target { width:100% }
+}

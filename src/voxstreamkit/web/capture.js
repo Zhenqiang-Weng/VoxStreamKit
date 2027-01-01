@@ -15,9 +15,11 @@ class Capture extends AudioWorkletProcessor {
     this.port.postMessage({pcm, start: this.start}, [pcm.buffer]);
     this.used = 0;
   }
-  process(inputs) {
+  process(inputs, outputs) {
     if (this.stopped) return false;
-    const audio = inputs[0][0];
+    // A push-to-talk source can have zero active channels between turns.
+    // Keep the PCM clock moving with the worklet's silent output quantum.
+    const audio = inputs[0][0] ?? outputs[0][0];
     if (audio) {
       for (let i = 0; i < audio.length; ++i) {
         if (!this.used) this.start = (currentFrame + i) / sampleRate;

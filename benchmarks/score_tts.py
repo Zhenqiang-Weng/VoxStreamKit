@@ -153,9 +153,15 @@ def switch_delays(run):
 
 
 def playback_stop(switches, at, source):
-    """Hard resets cut all old audio. A soft switch keeps one named source."""
+    """A switch can drain the full FIFO, keep one phrase or cut all old audio."""
     return next(
-        (s["at"] for s in switches if s["at"] > at and (source is None or s.get("keep") != source)),
+        (
+            s["at"]
+            for s in switches
+            if s["at"] > at
+            and not s.get("keepQueue")
+            and (source is None or s.get("keep") != source)
+        ),
         float("inf"),
     )
 
@@ -327,6 +333,12 @@ def score(folder, *, reference=None):
                 },
             )
             if e["phase"] == "queued":
+                if e.get("natural"):
+                    row["natural"] = 1
+                    row["predicted_s"] = round(e["predicted"], 4)
+                    row["predicted_silence_s"] = round(e["pause"], 4)
+                    row["profile_samples"] = e["observations"]
+                    row["remaining_s"] = round(e["remaining"], 4)
                 plan = plans.get((e["start"], e["end"], e["language"]))
                 if plan:
                     row["speech_budget"] = plan["budget"]
@@ -339,6 +351,9 @@ def score(folder, *, reference=None):
                 row["request_ms"] = round(received - origin, 2)
                 row["prefetch_ms"] = round(max(0, e["committed"] - received), 2)
             if e["phase"] == "first":
+                if "speaker" in e:
+                    row["speaker"] = e["speaker"]
+                    row["live_voice"] = int(bool(e.get("liveVoice")))
                 row["first_ms"] = round(at - e["committed"], 2)
                 row["request_first_ms"] = round(received - origin - row["request_ms"], 2)
                 row["pcm_ready_before_commit_ms"] = round(max(0, e["committed"] - received), 2)
@@ -353,6 +368,8 @@ def score(folder, *, reference=None):
                 row["elapsed_ms"] = round(received - origin - row["request_ms"], 2)
                 row["rtf"] = round(row["elapsed_ms"] / (1000 * e["seconds"]), 4)
             if e["phase"] == "drained":
+                if "silence" in e:
+                    row["silence_s"] = round(e["silence"], 4)
                 row["scheduled_end_ms"] = round(at - origin + e["lead"], 2)
                 row["scheduled_s"] = round(e["played"], 4)
             if e["phase"] == "buffered":

@@ -2,6 +2,24 @@
 
 在 16 GB Apple M4 上，Nano 用 CPU 合成语音，识别和翻译使用 MLX。所有延迟均来自预热后的单路实时回放。真人朗读、合成问答和课程口语使用不同的文本，不宜直接作成对比较。
 
+要验证译音是否会被麦克风重新识别，请参阅[轮流讲话与回声消除](ECHO.md)。它分别记录完整同传的播放积压、模拟回声和实体设备回录。
+
+## 原速完整播放与自适应追赶
+
+同一组 24 段中文录音来自 6 个视频，连续输入 180 秒。每 200 ms 预览、每 1,000 ms 确认，先英译，第 60 秒切日译，第 120 秒切回英译。使用实时说话人跟随、共享权重和实验翻译调度。默认原速模式在同一服务连续回放三次。追赶模式用单独预热的服务，在调整日文句号处理前后各回放一次。麦克风静音定稿另测。
+
+| 模式 | 原文确认到起播 P95 | 等待超过 2 秒 | 输入结束后剩余播放 | ASR 每轮 P95 | ASR 超过 200 ms | CER |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 原速三次 | 68.491–68.580 秒 | 每次 44 / 48 | 74.77–74.86 秒 | 89.5–97.0 ms | 3 / 2,700 | 1.875% |
+| 追赶，调整前 | 7.828 秒 | 10 / 48 | 4.40 秒 | 94.5 ms | 0 / 900 | 1.875% |
+| 追赶，保留日文句号 | 7.828 秒 | 10 / 48 | 4.24 秒 | 90.4 ms | 0 / 900 | 1.875% |
+
+原速三轮共 144 个可计时的分句，按最近秩计算的起播 P95 为 68.524 秒。ASR 合并 P95 为 95.4 ms，超时率 0.111%。每次 49 段都完整播放，最后一段只有收尾确认。音频安排在 Web Audio 时钟，未计物理输出延迟。三轮译音逐样本相同，按 1.00× 播放共 250.8 秒，包含 150 秒英语和 100.8 秒日语。未发出译文长度目标，未裁剪停顿。原速队列适合双方轮流说话，连续输入时译音越长，后面的话越晚听到。
+
+追赶模式最高 1.90×。两轮各有一个尚未播放的分句在切语言时撤回，重新翻译后完整播放，均无播放范围缺失或重复。保留日文句号可减少部分异常续读，另一个日语长句仍生成了 17.04 秒音频，接下来的 8 段等待均超过 2 秒。两种模式均未达到连续讲话下起播 P95 小于 2 秒。CER 衡量中文识别，无法验证译文内容或声音相似度。
+
+按下方[实时音色评分](#按说话人切换音色)方法，按播放块边界切分后，原速三轮每轮选中对应音色 49 / 49 句，最近声纹匹配 38 / 49 句，平均余弦相似度 0.364。追赶复测分别为 49 / 49、39 / 49、0.311。未做主观听评。
+
 ## 真人录音连续回放实测
 
 v0.9.0 使用同一份 180 秒中文录音连续回放三次，包含来自 6 个 B 站视频的 24 段口语。服务保持常驻，每次新开一个网页。每 200 ms 预览、每 1 秒确认，开场译为英语，第 60 秒切日语，第 120 秒切回英语，播放倍率上限维持 1.90×。三次送入识别服务的音频均与原始 PCM 一致。这里仅发布汇总结果，下面的 FLEURS 示例使用另一组录音。
@@ -45,7 +63,69 @@ VOX_BENCH_EXACT_INPUT=1 VOX_BENCH_RUNS=3 node benchmarks/tts_replay.cjs \
   --reference "$OUT/reference.txt" --source "$OUT/source.wav"
 ~~~
 
+播放方式默认使用 `VOX_BENCH_PLAYBACK=natural`，与网页的「原速完整播放」一致。回放程序会核对逐块输出帧数、1.00× 速度、零静音裁剪和零译文长度目标。要测试「自适应追赶」，请使用 `VOX_BENCH_PLAYBACK=adaptive`。对照实验可在回放命令前加 `VOX_BENCH_MT_SCHEDULING=1` 启用实验翻译调度，或加 `VOX_BENCH_TTS_LOW_MEMORY=1` 启用[低内存模式](../API.md#流式朗读译文)。两个开关独立，也可以同时启用。每种配置使用单独的回放和计分目录。回放会通过健康检查核验服务的设置。比较 `results.csv` 中的 `footprint_mib` 和逐次延迟，同时检查各次 `speech.csv` 的 `request_first_ms` 和 `rtf`。内存按服务器及其直接子进程的物理占用采样，未计 Chrome。
+
+测试[共享权重和音色前缀](../API.md#共享权重和音色前缀)时，先按 API 说明准备独立目录，保留相同的翻译调度选项，在回放命令中用新目录替换 `models`。此时不设 `VOX_BENCH_TTS_LOW_MEMORY`。例如在同一个服务中连续回放三次并校验输入。
+
+~~~bash
+VOX_BENCH_EXACT_INPUT=1 VOX_BENCH_MT_SCHEDULING=1 VOX_BENCH_RUNS=3 \
+  node benchmarks/tts_replay.cjs "$OUT/source.wav" "$OUT/resident" build/nano-resident 2
+.venv/bin/python -m benchmarks.score_tts_series "$OUT/resident" --runs 3 \
+  --reference "$OUT/reference.txt" --source "$OUT/source.wav"
+~~~
+
+`results.csv` 中的 `tts_first_p50_ms` 和 `tts_first_p95_ms` 从请求开始计到首块 PCM。`tts_rtf_p50` 和 `tts_rtf_p95` 按合成完成的句子统计，分母为原速音频时长。两种分位数均按线性插值计算。合并后的原始样本统计在 `pooled.json` 的 `tts_request_first_ms` 和 `tts_rtf`。从每次 `run.json` 的 `info.tts` 和 `endInfo.tts` 可检查锁页字节数与缓存计数器。比较时应固定音色，单独验证参考声。
+
+`results.csv` 的 `playback_mode` 标明播放方式，`after_input_s` 为原声结束到最后一块译音排程结束的秒数，`predicted_mae_s` 为原速模式逐句时长预测的平均绝对误差。`missing` 和 `repeated` 统计提交的原文位置，`playback_missing` 和 `playback_repeated` 只统计完整播放的分句。如果切换语言时按新语言重新提交同一句，可能出现重复提交且只播放一次。原速的 `speech.csv` 还区分 `admission_ms`（提交后等候合成）、`request_first_ms`（请求到首包）和 `buffer_ms`（首包到起播）。
+
 查看 `results.csv` 每次回放的 `confirmed_p95_ms`、`body_p95_ms`、`asr_p95_ms`、`timeout_pct` 和 `cer`。前两项分别按实际提交范围和去除句末标点的正文范围计时，采用最近秩。ASR 从分块到期到浏览器收到结果，P95 用线性插值，超过 200 ms 计超时。`pooled.json` 从所有样本重算分位数，不能替代逐次达标检查。逐句的 `speech.csv` 会记录预计可用播放时间和估计单字或单词时长。每轮的 `run.json` 保留实际原文范围和预判停顿位置。翻译、合成和语音活动随运行负载变化，保留原始记录才能复核。
+
+### 按说话人切换音色
+
+先配置[实时跟随说话人](../API.md#实时跟随说话人)。准备有授权的单声道录音，按来源连续排列，每个来源至少两段，同一组内为同一人。以下命令使用前面的 `OUT`、浏览器环境和共享权重目录。将 `SPEAKER` 设为在线声纹 ONNX 文件路径，`EVALUATOR` 设为独立的评测模型路径。两者都要求 16 kHz、80 维且按句减均值的特征。本机验证分别使用 CAM++ 中英双语和 WeSpeaker 英语 ResNet34 LM。
+
+~~~bash
+VOX_BENCH_EXACT_INPUT=1 VOX_BENCH_MT_SCHEDULING=1 VOX_BENCH_SPEAKER_MODEL="$SPEAKER" \
+  node benchmarks/tts_replay.cjs "$OUT/source.wav" "$OUT/live" build/nano-resident 2
+.venv/bin/python -m benchmarks.score_tts_series "$OUT/live" --runs 1 \
+  --source "$OUT/source.wav" --reference "$OUT/reference.txt"
+.venv/bin/python -m benchmarks.score_speakers "$OUT/live" --source "$OUT/source.wav" \
+  --manifest "$OUT/manifest.json" --model "$EVALUATOR"
+~~~
+
+网页仅收到按实时节奏送入的音频。评分时才读取本地的 `manifest.json`。这是按时间排列的数组，每项包含片段序号 `id`、来源 `cid`、`author`、人工原文 `text`、在合成输入中的 `start_ms` 和 `end_ms`，以及对应 PCM16LE 字节的 `pcm_sha256`。第一段允许用于在线采样，另外各段用于评测。获授权的原声、模型权重和音色信息请保留在本机。
+
+优先加 `--exact-blocks`，使用实际排程的 PCM 块边界提取逐句译音，避免不同浏览器时钟之间的切片偏差。此时输出 `voices_exact.csv` 和 `voices_exact.json`。该模式要求每个原文范围完整播放。只有在排程前就撤回且同一范围有完整替代译音的请求可以跳过。渲染时钟应无排程重叠、回调缺失、过早结束或超过 20 ms 的句内空档。省略此参数则从按时间戳重建的 48 kHz 回放音轨提取。
+
+评分命令可重复指定 `--baseline`，传入使用同一原声的其他回放计分目录。查看 `voices.csv` 的 `correct_route` 判断合成所用音色是否来自该组，再用 `correct_nearest` 检查实际播放音频最接近哪个来源。后者受参考录音环境、目标语言和变速影响。余弦相似度不代表还原百分比。`voices.json` 另含每组译音拼接后与各参考声的相似度矩阵。
+
+用以下命令生成试听对照和完整回放，依赖与[测试视频](#制作本机测试视频)相同。短版每组取第一段，要求原文边界能对齐完整译句。相邻译句保留实际播放间隔，仅对各段匹配响度并做 5 ms 边缘淡化。完整版包含默认混音以及两条独立的无损单声道音轨。
+
+~~~bash
+uv run --with pillow --with imageio-ffmpeg python -m benchmarks.render_speaker_pairs \
+  "$OUT/live" "$OUT/source.wav" "$OUT/manifest.json" "$OUT/listen.mp4"
+uv run --with pillow --with imageio-ffmpeg python -m benchmarks.render_tts \
+  "$OUT/live" "$OUT/source.wav" "$OUT/replay.mp4" --manifest "$OUT/manifest.json" \
+  --from-confirmation --lossless-tracks --credit "本地评测"
+~~~
+
+### 共享计算图实测
+
+16 GB Apple M4，24 段中文真人录音共 180 秒，单路实时回放，预览 200 ms，确认 1000 ms，实验翻译调度，英语、日语、英语各一分钟。每组在同一进程中连续测试三次。合成使用相同的 FP32 模型、预设音色及每算子 2 线程。共享图路径在 macOS 成功锁定了 96 MiB 查找表，英日各预热一次，正式请求命中 147 次。测试录音与参考稿仅保存在本机。
+
+| 回放 | 确认到起播 P95 | 超过 2 秒 | 正文 P95 | TTS 首包 P95 | 单句 RTF P95 | ASR 每轮 P95 | ASR 超时 | CER | 内存峰值 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 第一次 | 1.732 s | 1/48 | 1.935 s | 77.5 ms | 0.513 | 96.1 ms | 0/900 | 1.875% | 3836 MiB |
+| 第二次 | 1.908 s | 2/48 | 2.090 s | 90.8 ms | 0.489 | 94.4 ms | 1/900 | 1.875% | 3849 MiB |
+| 第三次 | 1.931 s | 1/48 | 1.945 s | 93.4 ms | 0.491 | 94.7 ms | 1/900 | 1.875% | 3859 MiB |
+| 共享图合并 | 1.908 s | 4/144 | 1.945 s | 89.9 ms | 0.498 | 95.0 ms | 2/2700 | 1.875% | 3859 MiB |
+| 相同调度，原图合并 | 2.388 s | 16/144 | 2.388 s | 494.9 ms | 1.038 | 99.7 ms | 11/2700 | 1.875% | 4142 MiB |
+
+三次均核对原始 PCM。每次播放 49 句，收尾句没有逐轮确认时间，计时 48 句，最近秩 P95 为升序第 46 个。全部 2700 轮的预览、确认以及三份终稿与基准一致，逐次 CER 为 12/640。每轮耗时从分块到期计到网页收到结果。两次超时都发生在回放开始的第一个 200 ms 分块。
+
+全部 147 句完整播完，没有超过 20 ms 的句内排程空档。4 次起播超时集中在第 32、45 句。译文提交时，前一句仍有约 0.95–1.21 秒待播。去掉尾部标点提早计时后，第二次回放的正文 P95 仍超过两秒。
+
+调速策略和 1.90× 上限未变，实际平均倍率从 1.608× 变为 1.635×。原图在外盘，共享图在内置盘，分时运行，未隔离其他工作负载。以上是完整配置对照。参考声单独测试，不能从表中推断其他音色的速度或发音质量。
 
 ## 24 组新问句
 
@@ -470,7 +550,7 @@ node benchmarks/tts_replay.cjs "$WAV" "$OUT/asr-mt"
 .venv/bin/python benchmarks/score_tts.py "$OUT/asr-mt" "$OUT/paced"
 ~~~
 
-[回放脚本](tts_replay.cjs)借用本机 8036 端口，退出时关闭本轮启动的服务。每组单独写入服务日志、网页时间戳、文字与内存数据。请仅在本机保留含原文、译文与音频的结果。[评分脚本](score_tts.py)生成每组的 `summary.json`、`rounds.csv` 和 `memory.csv`，开启朗读时另有 `speech.csv`、`queue.csv` 和按浏览器时序复原的 `playback.wav`。当前脚本默认使用自适应播放，历史整句基线需要旧版运行记录。
+[回放脚本](tts_replay.cjs)借用本机 8036 端口，退出时关闭本轮启动的服务。每组单独写入服务日志、网页时间戳、文字与内存数据。请仅在本机保留含原文、译文与音频的结果。[评分脚本](score_tts.py)生成每组的 `summary.json`、`rounds.csv` 和 `memory.csv`，开启朗读时另有 `speech.csv`、`queue.csv` 和按浏览器时序复原的 `playback.wav`。脚本现在默认原速完整播放，历史整句基线需要旧版运行记录。历史自适应配置请选择 `VOX_BENCH_PLAYBACK=adaptive`。
 
 
 ### 制作本机测试视频

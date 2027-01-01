@@ -56,6 +56,7 @@ function match(input, channels, at, overlap, desired, maxSkip, rate) {
 export class Tempo {
   debt = 0;
   quiet = 0;
+  silence = 0;
   trimmed = 0;
 
   // Preserve a minimum pause. Only trim sustained near-silence
@@ -74,6 +75,7 @@ export class Tempo {
         peak = Math.max(peak, Math.abs(chunk[j]));
       }
       this.quiet = peak < 160 && energy < chunk.length * 42 ** 2 ? this.quiet + n : 0;
+      if (this.quiet) this.silence += n / rate;
       if (behind && this.quiet - n >= rate * pause) {
         this.trimmed += n / rate;
         continue;

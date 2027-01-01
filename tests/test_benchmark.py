@@ -11,11 +11,13 @@ from benchmarks.prepare_bilibili import manuscript
 from benchmarks.prepare_tts_questions import RATE, SCRIPT, assemble
 from benchmarks.score_manuscript import spoken
 from benchmarks.score_pauses import pauses
+from benchmarks.score_speakers import exact_phrases
 from benchmarks.score_tts import (
     busy_seconds,
     coverage,
     overlaps_mt,
     playback,
+    playback_stop,
     question_handoffs,
     queue_stats,
     score,
@@ -28,6 +30,12 @@ from benchmarks.score_tts_questions import body_timings, question_rows
 from benchmarks.score_tts_series import audio_clock, handovers, pooled_scores
 from voxstreamkit.rescore import Revision
 from voxstreamkit.stream import Event, Stats
+
+
+def test_natural_switch_preserves_all_earlier_pcm_until_a_hard_reset():
+    switches = [dict(at=100, keepQueue=True), dict(at=210, keepQueue=True)]
+    assert playback_stop(switches, 50, 4) == float("inf")
+    assert playback_stop(switches + [dict(at=300)], 50, 4) == 300
 
 
 def test_demo_checks_the_same_samples_sent_over_the_wire(tmp_path):
@@ -297,6 +305,32 @@ def test_switch_retains_only_the_live_sentence_until_its_actual_end(tmp_path):
     assert result["tail_ms"] == 90
 
 
+def test_voice_scoring_tracks_exact_pcm_and_rejects_incomplete_playout(tmp_path):
+    pcm = np.array([10, 20, 30, 40, 50, 60], dtype="<i2")
+    pcm.tofile(tmp_path / "speech.pcm")
+    blocks = [
+        dict(source=src, frames=2, channels=1, rate=48000, audioEnd=i / 24000, endedClock=1)
+        for i, src in enumerate([0, 0, 8], 1)
+    ]
+    rows = [dict(played_fully="1", source_start=str(i), source_end=str(i + 8)) for i in (0, 8)]
+    segments = exact_phrases(tmp_path, {"blocks": blocks}, rows)
+    np.testing.assert_array_equal(segments[0], pcm[:4])
+    np.testing.assert_array_equal(segments[8], pcm[4:])
+    cancelled = dict(rows[1], played_fully="", unscheduled_s="3.4")
+    replaced = [rows[0], cancelled, rows[1]]
+    retry = exact_phrases(tmp_path, {"blocks": blocks}, replaced)
+    np.testing.assert_array_equal(retry[8], pcm[4:])
+    cancelled["play_ms"] = "0"
+    with pytest.raises(ValueError, match="partial"):
+        exact_phrases(tmp_path, {"blocks": blocks}, replaced)
+    rows[1]["played_fully"] = "0"
+    with pytest.raises(ValueError, match="partial"):
+        exact_phrases(tmp_path, {"blocks": blocks}, rows)
+    del blocks[0]["endedClock"]
+    with pytest.raises(ValueError, match="clock"):
+        exact_phrases(tmp_path, {"blocks": blocks}, rows)
+
+
 def test_audio_clock_does_not_charge_callback_delay_or_sentence_breaks_as_gaps():
     def block(start, end, callback):
         return dict(source=start, audioEnd=end, frames=800, rate=10000, endedClock=callback)
@@ -348,6 +382,9 @@ def test_series_pools_samples_without_averaging_percentiles_or_imputing_missing_
         )
         (folder / "original_questions.csv").write_text("confirmed_to_play_ms\n1200\n")
         (folder / "rounds.csv").write_text("return_ms\n200\n201\n")
+        (folder / "speech.csv").write_text(
+            "status,request_first_ms,rtf\ndone,100,0.35\ncancelled,140,\ncancelled,,\n"
+        )
     scores = pooled_scores(folders)
     assert scores["confirmed_to_play_ms"]["n"] == 20
     assert scores["confirmed_to_play_ms"]["p95_nearest_rank"] == 100
@@ -356,6 +393,10 @@ def test_series_pools_samples_without_averaging_percentiles_or_imputing_missing_
     assert scores["asr_return_ms"]["n"] == 4
     assert scores["over_200_ms"] == 2
     assert scores["timeout_pct"] == 50
+    assert scores["tts_request_first_ms"]["n"] == 4
+    assert scores["tts_request_first_ms"]["p50"] == 120
+    assert scores["tts_rtf"]["n"] == 2
+    assert scores["tts_rtf"]["p95"] == 0.35
 
 
 def test_real_series_uses_a_reference_without_question_boundaries(tmp_path, monkeypatch):

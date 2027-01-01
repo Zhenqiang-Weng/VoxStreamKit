@@ -1,0 +1,10 @@
+#pragma once
+
+// The native and Python backends compile the very same Metal sources.
+namespace voxstreamkit::asr::metal {
+inline constexpr char qkv[] = R"VOX(@qkv@)VOX";
+inline constexpr char tile[] = R"VOX(@int8_tile@)VOX";
+inline constexpr char vector[] = R"VOX(@int8_vector@)VOX";
+inline constexpr char ring_vector[] = R"VOX(@ring_vector@)VOX";
+inline constexpr char ring_blocks[] = R"VOX(@ring_blocks@)VOX";
+}  // namespace voxstreamkit::asr::metal

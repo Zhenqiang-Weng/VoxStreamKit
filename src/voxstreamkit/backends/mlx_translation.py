@@ -38,7 +38,16 @@ class M4Translator:
             mx.eval(qkv, gate_up, a.parameters(), m.parameters())
             self.projections.append((qkv, gate_up))
 
-    def step(self, tokens, cache):
+    def warmup_repairs(self):
+        """Compile the masked decode and short verification graphs before serving."""
+        # Exercise nonzero offsets with disposable inputs. No request or
+        # generated translation is retained after the model becomes ready.
+        cache = [KVCache() for _ in self.model.layers]
+        mx.eval(self.step(mx.zeros((16,), dtype=mx.int32), cache))
+        for size in (1, 2, 3, 6):
+            mx.eval(self.step(mx.zeros((size,), dtype=mx.int32), cache, reject=0))
+
+    def step(self, tokens, cache, *, reject=None):
         x = self.model.embed_tokens(tokens[None, :])
         n = tokens.size
         mask = create_attention_mask(x, cache[0])
@@ -58,7 +67,12 @@ class M4Translator:
             gate, up = mx.split(gate_up(layer.post_attention_layernorm(x)), 2, axis=-1)
             x = x + layer.mlp.down_proj(swiglu(gate, up))
         h = self.model.norm(x)
-        return mx.argmax(self.model.embed_tokens.as_linear(h)[0], axis=-1)
+        logits = self.model.embed_tokens.as_linear(h)[0]
+        if reject is not None:
+            # Only at the first divergent token. Plain greedy decoding from
+            # the exact same prefix would otherwise reproduce the error.
+            logits[0, reject] = -float("inf")
+        return mx.argmax(logits, axis=-1)
 
     def _prefill(self, tokens, cache, checkpoint):
         if checkpoint is None:
@@ -79,7 +93,9 @@ class M4Translator:
         # The caller uses only the layer caches, not the last hidden state.
         return True
 
-    def generate(self, prompt, draft, eos, cancelled, limit=192, *, prefill_checkpoint=None):
+    def generate(
+        self, prompt, draft, eos, cancelled, limit=192, *, prefill_checkpoint=None, retain=None
+    ):
         cache = [KVCache() for _ in self.model.layers]
         output = []
         # Keep the assistant marker as a single decode step, matching the
@@ -118,7 +134,64 @@ class M4Translator:
             mx.async_eval(following)
             index = token.item()
             if index in eos:
+                if retain is not None:
+                    retain(len(prompt), output, cache, prompt[-1])
                 return output
             output.append(index)
             token = following
         raise RuntimeError("Translation exceeded token budget")
+
+    def repair(
+        self,
+        cache,
+        prompt_size,
+        output,
+        start,
+        eos,
+        cancelled,
+        accept,
+        limit=8,
+        *,
+        prompt_token=None,
+        draft=(),
+    ):
+        """Consume one request's KV in place. Never attach KV from the old suffix."""
+        if not 0 <= start < len(output) or not cache or prompt_size < 1:
+            return ""
+        if start == 0 and prompt_token is None:
+            return ""
+        # The pipelined last step can have written EOS. Use actual layer
+        # offsets, and replay the last correct token to recover its logits.
+        keep = prompt_size + start - 1
+        if any(layer.offset < prompt_size + len(output) for layer in cache):
+            return ""
+        for layer in cache:
+            layer.trim(layer.offset - keep)
+        # A leading edit still has the entire original source and instructions.
+        # Replay their last ID, never a token from the rejected answer.
+        token = output[start - 1] if start else prompt_token
+        replacement = []
+        budget = min(limit, 192 - start)
+        while len(replacement) < budget:
+            if cancelled():
+                return None
+            rejected = output[start] if not replacement else None
+            # As in generate(), cap verification at six rows so ASR can
+            # interrupt between blocks. Only the first logit row is masked.
+            block = [token]
+            if not replacement:
+                block.extend(draft[: min(6, budget) - 1])
+            predicted = self.step(mx.array(block), cache, reject=rejected).tolist()
+            for i, token in enumerate(predicted, 1):
+                if token in eos:
+                    return ""
+                replacement.append(token)
+                result = accept(replacement)
+                if result:
+                    return result
+                if i < len(block) and token != block[i]:
+                    # Rows after the mismatch saw a token the model rejected.
+                    for layer in cache:
+                        layer.trim(len(block) - i)
+                    break
+        return ""

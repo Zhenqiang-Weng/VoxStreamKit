@@ -54,13 +54,17 @@ uv sync --locked --python 3.12 --extra mlx --extra mic
 
 PyTorch 用户将 `--backend mlx --mlx-bits 8` 换成 `--backend torch --device auto`。Windows 下将 `.venv/bin/` 换成 `.venv\Scripts\`。麦克风输入需要 PortAudio。WAV 和标准输入使用 16 kHz、单声道、16 位 PCM。命令行文件模式尽快处理输入，[计时程序](benchmarks/realtime.py)按每 20 ms 一包原速回放。
 
+## C++ 轻量运行时
+
+[原生 SDK 与 M4 快速试跑](native/README.md)提供可单独嵌入的 C++20 音频和会话库。macOS 的 `vox-live` 可连接本地 API，也可以把识别、翻译和语音合成全部放进一个进程，运行时不启动 Python。[原生常驻服务 `vox-serve`](native/README.md#原生常驻服务)提供同一套流式转写接口和网页，多路连接共享一份识别权重。说话人跟随和注意力换窗仍使用 Python 服务。[M4 原生预填充与续写压测](benchmarks/M4_NATIVE_GPU.md) · [C++ 与 Python 四路对照](benchmarks/NATIVE_SERVER.md) · [回声与三分钟同传实测](benchmarks/NATIVE.md)
+
 ## 多路实时 API
 
 用下方命令启动服务后，打开 [VoxStreamKit 网页演示](http://127.0.0.1:8000/)。点「播放示例」可直接体验随附的普通话样本，也可以使用麦克风或拖入音频文件。深色文字已确认，紫色文字会继续修订。点击「逐轮明细」查看实际耗时并导出 CSV。[网页使用和计时口径](API.md#网页演示)
 
 从 v0.7.0 起，在 Apple Silicon 上可用 `--translation-model` 启用[本地双语字幕](API.md#本地双语字幕)。网页并排显示原文和译文，录音中也能切换目标语言。切换时最新句优先，回到用过的语言会复用本次会话里已译完的句子。翻译需要独立权重。M4 用户可加 `--m4-translation` 加速暂译。[查看三分钟语言切换实测](benchmarks/TRANSLATION.md)
 
-要听译文，请安装 `tts` 扩展并指定 `--tts-model`，打开网页译文栏的扬声器。网页按已确认的分句提交译文，从 `POST /v1/audio/speech` 接收流式 PCM。播放器根据待播时长给出译文长度目标，优先精简赘词。启用 M4 翻译时，网页可提前准备短问句前的长句音频，原文确认并核对通过后才按序播放。切换目标语言会读完正在播放的分句，后续分句改用新语言，历史补译只更新文字。关闭朗读可立即停止。[配置与调用](API.md#流式朗读译文) · [连续回放实测](benchmarks/TTS.md)
+要听译文，请安装 `tts` 扩展并指定 `--tts-model`，打开网页译文栏的扬声器。默认「原速完整播放」按 1.00× 缓存并顺序播放，播完即释放。也可切换「自适应追赶」，按积压调整译文长度和语速。选择在下一句生效。麦克风停顿约 1 秒自动定稿，继续说话无需重新开始。音频设备面板支持拾音测试、回声消除、译音输出和音量设置。[拾音和回声消除插件](API.md#替换拾音和回声消除) · [配置与调用](API.md#流式朗读译文) · [连续回放实测](benchmarks/TTS.md)
 
 麦克风或实时 PCM 用 WebSocket 边发送边接收字幕。已有 WAV 文件可用 HTTP 上传，设置 `stream=true` 后会逐轮返回 SSE 事件。模型常驻服务端，多个连接共享动态批处理，每路单独维护音频、已确认文字和 KV 缓存。
 

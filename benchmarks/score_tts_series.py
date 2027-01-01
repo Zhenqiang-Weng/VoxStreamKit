@@ -7,7 +7,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from benchmarks.compare import accuracy
-from benchmarks.score_tts import save_rows, score, stats, verify_input
+from benchmarks.score_tts import coverage, save_rows, score, stats, verify_input
 from benchmarks.score_tts_questions import body_timings, question_rows
 
 
@@ -94,6 +94,18 @@ def evaluate(folder, manifest=None, *, reference=None, source=None):
     words = [r["body_to_play_ms"] for r in audit if r["body_to_play_ms"] != ""]
     q = [float(r["confirmed_to_play_ms"]) for r in questions if r["confirmed_to_play_ms"] != ""]
     opening = [b for b in run["blocks"] if b["source"] == int(rows[0]["source_start"])]
+    # Count resubmissions and completed playback separately. A queued
+    # translation can be replaced at a language change before it plays.
+    played = coverage(
+        {
+            "final": run["final"],
+            "commits": [
+                dict(start=int(r["source_start"]), end=int(r["source_end"]))
+                for r in rows
+                if r.get("played_fully") == "1"
+            ],
+        }
+    )
     result = dict(
         run=folder.name,
         server=run.get("serverPid"),
@@ -113,6 +125,22 @@ def evaluate(folder, manifest=None, *, reference=None, source=None):
         else accuracy("".join(m["text"] for m in manifest), run["final"])["cer"],
         early=sum(bool(c.get("handoff")) for c in run["commits"]),
         duration_plans=sum("targetMs" in c.get("plan", {}) for c in run["commits"]),
+        playback_mode=run.get("playback") or ("natural" if rows[0].get("natural") else "adaptive"),
+        after_input_s=round(
+            max(0, max(float(r.get("scheduled_end_ms") or 0) for r in rows) - run["elapsed"])
+            / 1000,
+            3,
+        )
+        if "elapsed" in run
+        else None,
+        predicted_mae_s=stats(
+            [
+                abs(float(r["predicted_s"]) - float(r["seconds"]))
+                for r in rows
+                if r.get("predicted_s") and r.get("seconds")
+            ]
+        ).get("mean"),
+        trimmed_s=round(sum(float(r.get("quiet_trimmed_s") or 0) for r in rows), 4),
         opening_delay_ms=rows[0]["confirmed_to_play_ms"],
         opening_pcm_ms=rows[0].get("startup_pcm_ms"),
         opening_packet_gap_ms=rows[0].get("max_packet_gap_ms"),
@@ -127,9 +155,15 @@ def evaluate(folder, manifest=None, *, reference=None, source=None):
         submitted=len(rows),
         missing=tts["uncommitted_units"],
         repeated=tts["repeated_units"],
+        playback_missing=played["uncommitted_units"],
+        playback_repeated=played["repeated_units"],
         flushed_s=tts["flushed_pcm_s"],
         avg_tempo=tts["scheduled_tempo"],
         max_tempo=max(b["speed"] for b in run["blocks"]),
+        tts_first_p50_ms=tts["request_first_ms"].get("p50"),
+        tts_first_p95_ms=tts["request_first_ms"].get("p95"),
+        tts_rtf_p50=tts["rtf"].get("p50"),
+        tts_rtf_p95=tts["rtf"].get("p95"),
         footprint_mib=summary["memory"]["footprint_mib"]["max"],
         **audio_clock(run["blocks"]),
     )
@@ -140,10 +174,12 @@ def evaluate(folder, manifest=None, *, reference=None, source=None):
 def pooled_scores(folders):
     """Pool individual samples across runs, leaving unobserved confirmations blank."""
 
-    def samples(filename, column):
+    def samples(filename, column, *, completed=False):
         for folder in folders:
             with (folder / filename).open(encoding="utf-8-sig") as stream:
                 for row in csv.DictReader(stream):
+                    if completed and row["status"] != "done":
+                        continue
                     if row[column] != "":
                         yield float(row[column])
 
@@ -159,6 +195,8 @@ def pooled_scores(folders):
             list(samples("original_questions.csv", "confirmed_to_play_ms"))
         ),
         "asr_return_ms": stats(asr),
+        "tts_request_first_ms": stats(list(samples("speech.csv", "request_first_ms"))),
+        "tts_rtf": stats(list(samples("speech.csv", "rtf", completed=True))),
         "over_200_ms": over,
         "timeout_pct": round(100 * over / len(asr), 4) if asr else None,
     }

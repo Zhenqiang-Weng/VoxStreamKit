@@ -1,0 +1,222 @@
+{
+  "aligned": false,
+  "seed": 20261229,
+  "order": [
+    "native",
+    "baseline",
+    "baseline",
+    "native",
+    "native",
+    "baseline",
+    "baseline",
+    "native"
+  ],
+  "native": {
+    "launches": [
+      {
+        "launch": 0,
+        "startup_ms": 494.942334,
+        "ready_poll_ms": 610.676,
+        "idle_footprint_mib": 1439.35,
+        "first_round_ms": [
+          72.997,
+          41.431,
+          59.943,
+          36.156
+        ],
+        "rounds": {
+          "n": 40,
+          "p50_ms": 31.207,
+          "p95_ms": 63.36,
+          "p99_ms": 72.997,
+          "max_ms": 72.997,
+          "over_200_ms": 0,
+          "timeout_pct": 0.0
+        }
+      },
+      {
+        "launch": 1,
+        "startup_ms": 519.245167,
+        "ready_poll_ms": 628.112,
+        "idle_footprint_mib": 1438.81,
+        "first_round_ms": [
+          52.387,
+          38.854,
+          46.817,
+          50.755
+        ],
+        "rounds": {
+          "n": 40,
+          "p50_ms": 30.143,
+          "p95_ms": 57.28,
+          "p99_ms": 70.152,
+          "max_ms": 70.152,
+          "over_200_ms": 0,
+          "timeout_pct": 0.0
+        }
+      },
+      {
+        "launch": 2,
+        "startup_ms": 535.145291,
+        "ready_poll_ms": 666.005,
+        "idle_footprint_mib": 1438.78,
+        "first_round_ms": [
+          53.185,
+          40.377,
+          48.777,
+          50.593
+        ],
+        "rounds": {
+          "n": 40,
+          "p50_ms": 30.323,
+          "p95_ms": 55.987,
+          "p99_ms": 67.039,
+          "max_ms": 67.039,
+          "over_200_ms": 0,
+          "timeout_pct": 0.0
+        }
+      },
+      {
+        "launch": 3,
+        "startup_ms": 510.586083,
+        "ready_poll_ms": 629.82,
+        "idle_footprint_mib": 1439.3,
+        "first_round_ms": [
+          54.048,
+          39.872,
+          48.741,
+          51.111
+        ],
+        "rounds": {
+          "n": 40,
+          "p50_ms": 32.623,
+          "p95_ms": 56.742,
+          "p99_ms": 73.196,
+          "max_ms": 73.196,
+          "over_200_ms": 0,
+          "timeout_pct": 0.0
+        }
+      }
+    ],
+    "first": {
+      "n": 16,
+      "p50_ms": 48.777,
+      "p95_ms": 72.997,
+      "p99_ms": 72.997,
+      "max_ms": 72.997,
+      "over_200_ms": 0,
+      "timeout_pct": 0.0
+    },
+    "ready_poll": {
+      "n": 4,
+      "p50_ms": 628.112,
+      "p95_ms": 666.005,
+      "p99_ms": 666.005,
+      "max_ms": 666.005
+    }
+  },
+  "baseline": {
+    "launches": [
+      {
+        "launch": 0,
+        "startup_ms": null,
+        "ready_poll_ms": 1063.471,
+        "idle_footprint_mib": 1174.95,
+        "first_round_ms": [
+          196.024,
+          206.157,
+          305.419,
+          233.728
+        ],
+        "rounds": {
+          "n": 40,
+          "p50_ms": 40.741,
+          "p95_ms": 206.157,
+          "p99_ms": 305.419,
+          "max_ms": 305.419,
+          "over_200_ms": 3,
+          "timeout_pct": 7.5
+        }
+      },
+      {
+        "launch": 1,
+        "startup_ms": null,
+        "ready_poll_ms": 326.629,
+        "idle_footprint_mib": 1177.11,
+        "first_round_ms": [
+          58.467,
+          71.934,
+          54.301,
+          49.47
+        ],
+        "rounds": {
+          "n": 40,
+          "p50_ms": 27.845,
+          "p95_ms": 58.467,
+          "p99_ms": 71.934,
+          "max_ms": 71.934,
+          "over_200_ms": 0,
+          "timeout_pct": 0.0
+        }
+      },
+      {
+        "launch": 2,
+        "startup_ms": null,
+        "ready_poll_ms": 442.151,
+        "idle_footprint_mib": 1176.69,
+        "first_round_ms": [
+          60.841,
+          46.079,
+          56.365,
+          58.175
+        ],
+        "rounds": {
+          "n": 40,
+          "p50_ms": 32.399,
+          "p95_ms": 58.175,
+          "p99_ms": 66.088,
+          "max_ms": 66.088,
+          "over_200_ms": 0,
+          "timeout_pct": 0.0
+        }
+      },
+      {
+        "launch": 3,
+        "startup_ms": null,
+        "ready_poll_ms": 430.387,
+        "idle_footprint_mib": 1179.55,
+        "first_round_ms": [
+          61.516,
+          48.086,
+          55.824,
+          58.757
+        ],
+        "rounds": {
+          "n": 40,
+          "p50_ms": 29.689,
+          "p95_ms": 59.591,
+          "p99_ms": 66.945,
+          "max_ms": 66.945,
+          "over_200_ms": 0,
+          "timeout_pct": 0.0
+        }
+      }
+    ],
+    "first": {
+      "n": 16,
+      "p50_ms": 58.467,
+      "p95_ms": 305.419,
+      "p99_ms": 305.419,
+      "max_ms": 305.419,
+      "over_200_ms": 3,
+      "timeout_pct": 18.75
+    },
+    "ready_poll": {
+      "n": 4,
+      "p50_ms": 430.387,
+      "p95_ms": 1063.471,
+      "p99_ms": 1063.471,
+      "max_ms": 1063.471
+    }
+  }
+}

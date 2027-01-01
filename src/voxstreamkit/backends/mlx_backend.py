@@ -171,6 +171,7 @@ class MLXBackend(QwenBase):
         self.compact = m4_compact
         self.m4_experimental = m4_experimental
         self.m4_ring = m4_ring
+        self._prompt_kv = None
         self.ring_tiled = self.ring_wrapped = self.ring_grows = 0
         # One corrected token plus three speculative rows fit the short M4 kernel.
         self.continuation_draft_limit = 3 if (m4_experimental or m4_ring) else 0
@@ -200,6 +201,23 @@ class MLXBackend(QwenBase):
             from .mlx_ring import warmup
 
             warmup()
+            # Only the causal system/user header is independent of the
+            # recording. Keep compact KV, never a live ring or its audio.
+            head = self.prompt.before_audio
+            if self.fusion is not None and 0 < len(head) <= 128:
+                cache = self.new_cache()
+                self.prefill_audio_kv(cache, head, None)
+                self._prompt_kv = self.snapshot(cache, 0, head)
+                mx.eval(self._prompt_kv.layers)
+
+    def seed_prompt(self, cache):
+        """Initialize an empty stream ring without sharing writable slots."""
+        saved = self._prompt_kv
+        if saved is None or saved.ids != self.prompt.before_audio or any(c.offset for c in cache):
+            return False
+        for layer, (keys, values) in zip(cache, saved.layers, strict=True):
+            layer.append(keys, values)
+        return True
 
     def new_cache(self) -> list[KVCache]:
         if getattr(self, "m4_ring", False):

@@ -43,7 +43,7 @@ where = ["src"]
 include = ["voxstreamkit", "voxstreamkit.*"]
 
 [tool.setuptools.package-data]
-voxstreamkit = ["web/*.html", "web/*.css", "web/*.js", "web/*.mjs"]
+voxstreamkit = ["web/*.html", "web/*.css", "web/*.js", "web/*.mjs", "backends/metal/*.metal"]
 
 [tool.setuptools.data-files]
 "share/voxstreamkit" = ["examples/fleurs-cmn.wav", "MEDIA.md", "ENFORCEMENT.md"]

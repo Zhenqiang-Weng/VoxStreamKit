@@ -14,6 +14,13 @@ from pathlib import Path
 from time import perf_counter, sleep
 
 from .batching import BusyError
+from .translation_facts import (
+    has_negation,
+    lost_facts,
+    repair_span,
+    restore_day,
+    restore_quantities,
+)
 
 LANGUAGES = {
     "en": ("英语", "English"),
@@ -136,10 +143,12 @@ def _messages(source, target, text, context, speech_budget=None):
                 f"{numbering}Output only the translation."
             )
     elif source in ("zh", "yue") or target == "zh":
-        instruction = f"将以下文本逐行翻译为简洁自然的{zh}，保留编号，只输出译文，不要额外解释："
+        instruction = (
+            f"将以下文本逐行完整翻译为自然的{zh}，保留原意、细节和编号，只输出译文，不要额外解释："
+        )
     else:
         instruction = (
-            f"Translate each line into concise, natural {en}. "
+            f"Translate each line in full into natural {en}. Preserve the details. "
             "Keep the numbering and output only the translation."
         )
     # Give the model a completed first line, but never sample or emit it again.
@@ -181,7 +190,10 @@ def _numbers(text):
 
 def _lost_detail(source, target, text, result):
     """Conservative retry signals, not an estimate of translation quality."""
-    if _numbers(text) != _numbers(result):
+    if source in ("zh", "yue") and target == "en":
+        if lost_facts(text, result):
+            return True
+    elif _numbers(text) != _numbers(result):
         return True
     identifiers = re.findall(r"\b[A-Z][A-Z0-9-]+\b", text, re.ASCII)
     if any(term.casefold() not in result.casefold() for term in identifiers):
@@ -195,18 +207,8 @@ def _lost_detail(source, target, text, result):
             return True
         if "百分之" in text and not re.search(r"[%％]|percent|パーセント", result, re.I):
             return True
-    if source in ("zh", "yue") and re.search(
-        r"不是|不能|不可|没有|不要|不得|并不|从未|禁止|([\u4e00-\u9fff])[\u4e00-\u9fff]{1,3}不\1",
-        text,
-    ):
-        if target == "en":
-            return not re.search(
-                r"\b(?:no|not|never|without|neither|cannot|rather than|instead of)\b|n['’]t\b",
-                result,
-                re.I,
-            )
-        if target == "ja":
-            return not re.search("ない|なく|ません|ずに|禁止|ぬ[。？]|違う", result)
+    if source in ("zh", "yue") and target == "ja" and has_negation(text):
+        return not re.search("ない|なく|ません|ずに|禁止|ぬ[。？]|違う", result)
     return False
 
 
@@ -228,8 +230,11 @@ _priority = None
 class ASRPriority:
     """Single writer per field. The ASR event loop never waits for the MT process."""
 
-    def __init__(self, ctx):
+    def __init__(self, ctx, *, experimental=False):
         self.state = ctx.RawArray("d", 4)
+        self.experimental = experimental
+        self.decode_margin = 0.020 if experimental else 0.012
+        self.late_margin = 0.015 if experimental else 0.003
 
     def notify(self, busy, next_due):
         # Only the ASR scheduler writes these fields.
@@ -239,11 +244,17 @@ class ASRPriority:
     def checkpoint(self, cancelled, *, prefill=False, partial=False):
         # Don't submit a long prefill immediately before the next live chunk.
         # A saturated ASR server must still let translation advance.
-        margin = (0.035 if partial else 0.070) if prefill else 0.012
+        # Browser packet pacing can put the next 200 ms block about 13 ms
+        # either side of its prediction. Keep the gate closed across that
+        # jitter, including the interval before the scheduler sets busy.
+        margin = (0.035 if partial else 0.070) if prefill else self.decode_margin
         max_wait = 0.165 if prefill else 0.105
         start = perf_counter()
         now = start
-        while self.state[0] or -0.003 <= self.state[1] - now <= margin:
+        while True:
+            due = self.state[1]
+            if not self.state[0] and not (due > 0 and -self.late_margin <= due - now <= margin):
+                break
             if cancelled() or now - start >= max_wait:
                 break
             sleep(0.001)
@@ -272,7 +283,11 @@ def _m4_decoder(path):
     return M4Translator(_load(path)[0])
 
 
-def _translate(path, source, target, text, slot, m4, draft, context=None, speech_budget=None):
+def _warmup_repairs(path):
+    _m4_decoder(path).warmup_repairs()
+
+
+def _decode(path, slot, m4, draft, prompt, prefix, retain=None):
     def cancelled():
         return _cancel_flags is not None and _cancel_flags[slot]
 
@@ -281,7 +296,6 @@ def _translate(path, source, target, text, slot, m4, draft, context=None, speech
     model, tokenizer = _load(path)
     from mlx_lm import stream_generate
 
-    prompt, prefix = _messages(source, target, text, context, speech_budget)
     tokens = tokenizer.apply_chat_template(
         [{"role": "user", "content": prompt}],
         add_generation_prompt=True,
@@ -291,14 +305,21 @@ def _translate(path, source, target, text, slot, m4, draft, context=None, speech
     if m4:
         guesses = tokenizer.encode(draft, add_special_tokens=False) if draft else []
         decoder = _m4_decoder(path)
-        if _priority and _priority.checkpoint(cancelled, prefill=True):
+        # Only shorten the first reservation if we also guarantee an ASR
+        # checkpoint after that first group, even if the client disconnects.
+        partial = bool(
+            _priority and _priority.experimental and (_priority.state[0] or _priority.state[1])
+        )
+        if _priority and _priority.checkpoint(cancelled, prefill=True, partial=partial):
             return None
 
         def checkpoint():
             return _priority.checkpoint(cancelled) if _priority else cancelled()
 
         options = {}
-        if _priority and (_priority.state[0] or _priority.state[1]):
+        if retain is not None:
+            options["retain"] = retain
+        if _priority and (partial or _priority.state[0] or _priority.state[1]):
             options["prefill_checkpoint"] = lambda: _priority.checkpoint(
                 cancelled, prefill=True, partial=True
             )
@@ -315,22 +336,131 @@ def _translate(path, source, target, text, slot, m4, draft, context=None, speech
                 raise RuntimeError("Translation exceeded token budget")
             pieces.append(part.text)
         result = "".join(pieces).strip()
-    if speech_budget:
-        example_leak = _short_subtitles(source, target, text, speech_budget) and (
-            any(example in result for _, example in _SHORT_SUBTITLES)
-            or re.search(r"(?:^|\n)\s*\d+[.、]\s", result)
-        )
-        if not result or example_leak or _lost_detail(source, target, text, result):
-            return _translate(path, source, target, text, slot, m4, "", context)
-        result = _spoken_result(target, result, speech_budget)
-    if context:
-        previous, translated = context
-        leaked = previous != text and len(translated) >= 12 and result.startswith(translated)
-        if not result or leaked or re.search(r"(?:^|\n)\s*[123][.、]\s", result):
-            return _translate(path, source, target, text, slot, m4, "")
-    if not result:
-        raise RuntimeError("Empty translation")
     return result
+
+
+def _leaked(text, context, result):
+    if not context:
+        return False
+    previous, translated = context
+    repeat = previous != text and len(translated) >= 12 and result.startswith(translated)
+    return repeat or bool(re.search(r"(?:^|\n)\s*[123][.、]\s", result))
+
+
+def _repair(path, slot, source, text, result, state):
+    span = repair_span(text, result)
+    if not span:
+        fixed = restore_quantities(text, result)
+        if fixed and not _lost_detail(source, "en", text, fixed):
+            return fixed
+        return ""
+    size, ids, cache, marker = state
+    _, tokenizer = _load(path)
+
+    def decode(tokens):
+        return tokenizer.decode(tokens, clean_up_tokenization_spaces=False)
+
+    raw = decode(ids)
+    if raw.strip() != result:
+        return ""
+    # Tokenizers may attach a space to either side of the boundary. Only
+    # reuse exact generated IDs; never retokenize an approximate prefix.
+    left = raw[: len(raw) - len(raw.lstrip()) + span.start]
+    for boundary in (left.rstrip(), left):
+        if not boundary and span.start == 0 and marker is not None:
+            prefix = []
+            break
+        prefix = tokenizer.encode(boundary, add_special_tokens=False)
+        if prefix and ids[: len(prefix)] == prefix and decode(prefix) == boundary:
+            break
+    else:
+        return ""
+
+    def cancelled():
+        return _cancel_flags is not None and _cancel_flags[slot]
+
+    def checkpoint():
+        return _priority.checkpoint(cancelled) if _priority else cancelled()
+
+    def accept(tokens):
+        joined = span.join(result, decode(prefix + tokens).lstrip())
+        if joined and not _lost_detail(source, "en", text, joined):
+            return joined
+        return ""
+
+    options = {} if prefix else {"prompt_token": marker}
+    draft = span.draft(result)
+    if draft:
+        # Verify the auxiliary tokens and predict the next token in one
+        # forward. Never use a draft that retokenizes the trusted prefix.
+        guess = tokenizer.encode(draft, add_special_tokens=False)
+        if guess[: len(prefix)] == prefix:
+            options["draft"] = guess[len(prefix) :]
+    return _m4_decoder(path).repair(
+        cache, size, ids, len(prefix), tokenizer.eos_token_ids, checkpoint, accept, **options
+    )
+
+
+def _translate(path, source, target, text, slot, m4, draft, context=None, speech_budget=None):
+    prompt, prefix = _messages(source, target, text, context, speech_budget)
+    check_facts = source in ("zh", "yue") and target == "en"
+    state = None
+
+    def retain(prompt_size, ids, cache, marker=None):
+        nonlocal state
+        state = prompt_size, ids, cache, marker
+
+    if m4 and check_facts and not speech_budget:
+        result = _decode(path, slot, m4, draft, prompt, prefix, retain)
+    else:
+        result = _decode(path, slot, m4, draft, prompt, prefix)
+    if result is None:
+        return None
+    example_leak = _short_subtitles(source, target, text, speech_budget) and (
+        any(example in result for _, example in _SHORT_SUBTITLES)
+        or re.search(r"(?:^|\n)\s*\d+[.、]\s", result)
+    )
+    invalid = not result or example_leak or _leaked(text, context, result)
+    if check_facts and not invalid:
+        result = restore_day(text, result)
+    if invalid:
+        if not (context or speech_budget):
+            raise RuntimeError("Empty translation")
+        prompt, prefix = _prompt(source, target, text), ""
+    elif speech_budget:
+        if not _lost_detail(source, target, text, result):
+            return _spoken_result(target, result, speech_budget)
+        prompt, prefix = _messages(source, target, text, context)
+    elif check_facts and lost_facts(text, result):
+        if state is not None:
+            fixed = _repair(path, slot, source, text, result, state)
+            if fixed is None or fixed:
+                return fixed
+        # A fixed preceding translation may bias the next date. Decode the
+        # original sentence in isolation, never the faulty English hypothesis.
+        prompt = (
+            "将以下文本完整翻译为英语，准确保留日期、时间、数字、单位和否定关系，"
+            f"只输出译文：\n\n{text}"
+        )
+        prefix = ""
+    else:
+        return result
+
+    # A new instruction or context invalidates all target KV. Drop the
+    # request-local state before the single full retry allocates another cache.
+    state = None
+    retry = _decode(path, slot, m4, "", prompt, prefix)
+    if retry is None:
+        return None
+    if not retry or (prefix and _leaked(text, context, retry)):
+        if invalid:
+            raise RuntimeError("Empty or repeated translation")
+        return result
+    if check_facts:
+        retry = restore_day(text, retry)
+        if not invalid and _lost_detail(source, target, text, retry):
+            return result
+    return retry
 
 
 class TranslationWorker:
@@ -387,7 +517,9 @@ class TranslationWorker:
 
 
 @asynccontextmanager
-async def translation_service(model_dir, language, capacity, *, m4=False, engine=None):
+async def translation_service(
+    model_dir, language, capacity, *, m4=False, engine=None, experimental_scheduling=False
+):
     if model_dir is None:
         if m4:
             raise ValueError("--m4-translation requires --translation-model")
@@ -401,7 +533,11 @@ async def translation_service(model_dir, language, capacity, *, m4=False, engine
         raise ValueError("--translation-model expects HY-MT1.5-1.8B in MLX format")
     ctx = multiprocessing.get_context("spawn")
     flags = ctx.RawArray("B", capacity)
-    priority = ASRPriority(ctx) if m4 and engine is not None else None
+    priority = (
+        ASRPriority(ctx, experimental=experimental_scheduling)
+        if m4 and engine is not None
+        else None
+    )
     pool = ProcessPoolExecutor(
         max_workers=1, mp_context=ctx, initializer=_init_worker, initargs=(flags, priority)
     )
@@ -415,6 +551,8 @@ async def translation_service(model_dir, language, capacity, *, m4=False, engine
             await worker.translate("Hello.", "zh")
         else:
             await worker.translate("你好。", "en")
+        if m4 and worker.source in ("zh", "yue"):
+            await asyncio.get_running_loop().run_in_executor(pool, _warmup_repairs, path)
         yield worker
     finally:
         if priority:

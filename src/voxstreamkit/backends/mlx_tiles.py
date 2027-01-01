@@ -1,61 +1,13 @@
 """M4 W8A16 decoder projections. One 32-lane SIMD group owns a 16-by-16 tile."""
 
+from pathlib import Path
+
 import mlx.core as mx
 
 # Each SIMD lane reads two adjacent columns from each 8x8 B fragment.
 # Both fragments fit in a single uchar4. Quantization parameters are shared
 # across the eight K steps within one 64-channel affine group.
-_SOURCE = """
-    uint lane = thread_index_in_simdgroup;
-    uint row = ((lane >> 4) << 2) | ((lane >> 1) & 3);
-    uint pair = ((lane >> 2) & 2) | (lane & 1);
-    uint M = x_shape[1];
-    uint tile = thread_position_in_grid.x / 32;
-    uint m = thread_position_in_grid.y * 16 + row;
-    uint col = tile * 8 + pair;
-    const device half2 *X = reinterpret_cast<const device half2*>(x);
-    const device uchar4 *W = reinterpret_cast<const device uchar4*>(w);
-    const device half4 *S = reinterpret_cast<const device half4*>(scales);
-    const device half4 *B = reinterpret_cast<const device half4*>(biases);
-    device half2 *Y = reinterpret_cast<device half2*>(out);
-
-    simdgroup_float8x8 acc[2][2];
-    uint base[2];
-    for (uint i = 0; i < 2; ++i) {
-        // Invalid bottom rows still participate in the SIMD instructions.
-        base[i] = min(m + i*8, M-1) * (K/2) + pair;
-        for (uint j = 0; j < 2; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
-    }
-    for (uint g = 0; g < K/64; ++g) {
-        uint block = tile*(K/64) + g;
-        half4 scale = S[block*4 + pair];
-        half4 bias = B[block*4 + pair];
-        #pragma clang loop unroll(full)
-        for (uint k = 0; k < 8; ++k) {
-            simdgroup_half8x8 a[2], b[2];
-            for (uint i = 0; i < 2; ++i) {
-                half2 v = X[base[i] + g*32 + k*4];
-                a[i].thread_elements()[0] = v.x;
-                a[i].thread_elements()[1] = v.y;
-            }
-            half4 v = fma(half4(W[(block*8 + k)*32 + lane]), scale, bias);
-            b[0].thread_elements()[0] = v.x;
-            b[0].thread_elements()[1] = v.y;
-            b[1].thread_elements()[0] = v.z;
-            b[1].thread_elements()[1] = v.w;
-            for (uint i = 0; i < 2; ++i)
-                for (uint j = 0; j < 2; ++j)
-                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
-        }
-    }
-    for (uint i = 0; i < 2; ++i) {
-        if (m + 8*i >= M) continue;
-        for (uint j = 0; j < 2; ++j) {
-            Y[(m + 8*i)*(N/2) + col + 4*j] = half2(
-                acc[i][j].thread_elements()[0], acc[i][j].thread_elements()[1]);
-        }
-    }
-"""
+_SOURCE = (Path(__file__).with_name("metal") / "int8_tile.metal").read_text(encoding="utf-8")
 _MATMUL = mx.fast.metal_kernel(
     name="streamkit_m4_int8_tile16",
     input_names=["x", "w", "scales", "biases"],
@@ -67,47 +19,7 @@ _MATMUL = mx.fast.metal_kernel(
 
 # The K coordinate of a lane is encoded in bits 1, 2 and 4. Reduce only
 # across those lanes, keeping the two pairs of output columns independent.
-_VECTOR = """
-    uint lane = thread_index_in_simdgroup;
-    uint sg = simdgroup_index_in_threadgroup;
-    uint tile = threadgroup_position_in_grid.x;
-    uint row = ((lane >> 4) << 2) | ((lane >> 1) & 3);
-    uint pair = ((lane >> 2) & 2) | (lane & 1);
-    const device uchar4 *W = reinterpret_cast<const device uchar4*>(w);
-    const device half4 *S = reinterpret_cast<const device half4*>(scales);
-    const device half4 *B = reinterpret_cast<const device half4*>(biases);
-    device half2 *Y = reinterpret_cast<device half2*>(out);
-    float4 acc[M];
-    for (uint i = 0; i < M; ++i) acc[i] = 0.0f;
-    for (uint g = sg; g < K/64; g += SG) {
-        uint block = tile*(K/64) + g;
-        half4 scale = S[block*4 + pair];
-        half4 bias = B[block*4 + pair];
-        #pragma clang loop unroll(full)
-        for (uint k = 0; k < 8; ++k) {
-            half4 v = fma(half4(W[(block*8 + k)*32 + lane]), scale, bias);
-            for (uint i = 0; i < M; ++i)
-                acc[i] += float4(v) * float(x[i*K+g*64+k*8+row]);
-        }
-    }
-    threadgroup float4 partial[SG*4*M];
-    for (uint i = 0; i < M; ++i) {
-        float4 r = acc[i];
-        r += simd_shuffle_xor(r, 2);
-        r += simd_shuffle_xor(r, 4);
-        r += simd_shuffle_xor(r, 16);
-        if (row == 0) partial[(sg*M+i)*4+pair] = r;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint j = thread_index_in_threadgroup;
-    if (j < 4*M) {
-        float4 r = 0.0f;
-        for (uint s = 0; s < SG; ++s) r += partial[s*M*4+j];
-        uint dst = (j/4)*(N/2) + tile*8 + j%4;
-        Y[dst] = half2(r.xy);
-        Y[dst+4] = half2(r.zw);
-    }
-"""
+_VECTOR = (Path(__file__).with_name("metal") / "int8_vector.metal").read_text(encoding="utf-8")
 _MATVEC = mx.fast.metal_kernel(
     name="streamkit_m4_int8_matvec",
     input_names=["x", "w", "scales", "biases"],
@@ -170,7 +82,7 @@ def _matmul(x, buffers, k, n):
         inputs=[x, *buffers],
         grid=(n // 16 * 32, (m + 15) // 16, 1),
         threadgroup=(32, 1, 1),
-        template=[("K", k), ("N", n)],
+        template=[("K", k), ("N", n), ("TM", 2), ("TN", 1)],
         output_shapes=[(1, m, n)],
         output_dtypes=[mx.float16],
     )[0]

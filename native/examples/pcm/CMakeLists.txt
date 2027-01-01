@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.20)
+project(VoxPCMExample LANGUAGES CXX)
+find_package(VoxStreamKit CONFIG REQUIRED)
+add_executable(vox-pcm main.cpp)
+target_link_libraries(vox-pcm PRIVATE VoxStreamKit::audio)

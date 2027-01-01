@@ -29,6 +29,7 @@ export class Results {
     this.total = 0;
     this.sent = new Map();
     this.samples = 0;
+    this.lastVoiceEnd = null;
     this.first = null;
     this.firstConfirmed = null;
     this.onset = null;
@@ -43,6 +44,9 @@ export class Results {
 
   get uploaded() { return this.mode === "file"; }
   get confirmed() { return this.finalText + this.stable; }
+  get quietMs() {
+    return this.lastVoiceEnd == null ? 0 : (this.samples - this.lastVoiceEnd) * 1000 / RATE;
+  }
 
   packet(samples, capturedAt, sentAt) {
     let power = 0;
@@ -62,6 +66,7 @@ export class Results {
       }
     }
     this.samples += samples.length;
+    if (rms >= this.threshold) this.lastVoiceEnd = this.samples;
     this.sent.set(this.samples, sentAt);
     return rms;
   }
@@ -83,6 +88,13 @@ export class Results {
     }
     const final = event.type === "final";
     const end = event.end_ms;
+    if (event.idle) {
+      for (const key of this.sent.keys()) {
+        if (key > end * RATE / 1000) break;
+        this.sent.delete(key);
+      }
+      return;
+    }
     this.duration = end;
     const voice = this.onset ?? this.candidate;
     const origin = this.uploaded ? this.requestAt : voice?.at;
@@ -104,7 +116,7 @@ export class Results {
     if (event.compute_ms == null) return;
     const sample = Math.round(end * RATE / 1000);
     const base = this.uploaded ? this.previous : this.sent.get(sample);
-    const phase = final ? "定稿" : end % this.commit === 0 ? "确认检查" : "预览";
+    const phase = final ? "定稿" : (event.turn_ms ?? end) % this.commit === 0 ? "确认检查" : "预览";
     this.rounds.push({
       index: this.rounds.length + 1, end, phase, compute: event.compute_ms,
       lag: base == null ? null : now - base,

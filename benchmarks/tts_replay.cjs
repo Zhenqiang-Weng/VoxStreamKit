@@ -5,6 +5,10 @@
 // VOX_BENCH_RUNS=N repeats the selected route N times on the same resident server.
 // VOX_BENCH_ROUTE=ja,8000:en changes the language 8 seconds into a short recording.
 // VOX_BENCH_EXACT_INPUT=1 verifies canonical mono 16 kHz PCM16 against the wire.
+// VOX_BENCH_TTS_LOW_MEMORY=1 enables the optional MOSS ONNX memory savings.
+// VOX_BENCH_MT_SCHEDULING=1 enables the experimental M4 translation scheduler.
+// VOX_BENCH_SPEAKER_MODEL=... enables matching using only incoming PCM.
+// VOX_BENCH_PLAYBACK=natural (default) or adaptive selects the UI policy.
 const fs = require("node:fs");
 const {createHash} = require("node:crypto");
 const path = require("node:path");
@@ -64,6 +68,20 @@ const args = [
   "--fast-rollover", "--mlx-wired-mib", "1536", "--batch-wait-ms", "1", "--trace-latency",
 ];
 if (model) args.push("--tts-model", model, "--tts-threads", threads);
+const speakerModel = process.env.VOX_BENCH_SPEAKER_MODEL;
+const playback = process.env.VOX_BENCH_PLAYBACK || "natural";
+assert(["natural","adaptive"].includes(playback));
+if (speakerModel) {
+  assert(model, "Live voices need a TTS model");
+  args.push("--tts-speaker-model", speakerModel);
+}
+const experimental = process.env.VOX_BENCH_MT_SCHEDULING === "1";
+if (experimental) args.push("--experimental-mt-scheduling");
+const lowMemory = process.env.VOX_BENCH_TTS_LOW_MEMORY === "1";
+if (lowMemory) {
+  assert(model, "Low-memory speech needs a TTS model");
+  args.push("--tts-low-memory");
+}
 
 async function instrument(changesAt) {
   const {Results} = await import("./demo/session.mjs");
@@ -141,6 +159,10 @@ async function instrument(changesAt) {
   };
   Results.prototype.update = function(event, at) {
     const ret = update.call(this, event, at);
+    if (event.speaker) {
+      const {index, start_ms, source_start, compute_ms} = event.speaker;
+      (run.speakers ??= []).push({index, start_ms, source_start, compute_ms, end:event.end_ms, at});
+    }
     if (this.onset) run.onset ??= this.onset.at;
     if (event.compute_ms != null) {
       run.rounds.push({end:event.end_ms, at, due:due.get(event.end_ms), compute:event.compute_ms, timing:event.timing, final:event.type === "final",
@@ -259,6 +281,14 @@ async function main() {
     }
     assert(info && server.exitCode == null, "Local startup failed. Check server.log");
     assert.equal(Boolean(info.tts), Boolean(model));
+    assert.equal(Boolean(info.tts?.follow_voice), Boolean(speakerModel));
+    assert.equal(info.experimental_mt_scheduling, experimental);
+    if (model) {
+      assert.equal(info.tts.low_memory, lowMemory);
+      const resident = fs.existsSync(path.join(model, "MOSS-TTS-Nano-100M-ONNX", "voxstreamkit_global.onnx"));
+      assert.equal(!!info.tts.resident, resident);
+      if (resident) assert.equal(info.tts.frame_overlap, Number(threads) > 1);
+    }
     assert.equal(info.active_sessions, 0);
     console.log("ready", server.pid, info.tts?.backend || "ASR + MT", new Date());
     browser = await chromium.launch({channel:"chrome", headless:true, args:[
@@ -313,10 +343,16 @@ async function replay(browser, server, info, folder, englishOnly) {
       console.log("verified browser input", decoded);
     }
     await page.selectOption("#target", englishOnly ? "en" : initial);
+    if (speakerModel) {
+      await page.click("#settings");
+      await page.selectOption("#followVoice", "1");
+      await page.click("#options .primary");
+    }
     await page.evaluate(instrument, englishOnly ? {} : schedule);
     if (model) {
       await page.click("#speak");
       await page.waitForSelector('#speak[aria-pressed="true"]');
+      await page.selectOption("#playMode", playback);
     }
     const mem = [];
     sampler = spawn(".venv/bin/python", [path.join(__dirname,"tts_memory.py"), server.pid],
@@ -326,7 +362,8 @@ async function replay(browser, server, info, folder, englishOnly) {
     assert(mem[0]?.rows.length >= 2, "Check access to macOS process memory counters");
     console.log("initial RSS and footprint (KiB)", mem[0]);
     await page.click("#example");
-    const until = Date.now() + 270000;
+    // A continuous source can end long before normal-speed playback does.
+    const until = Date.now() + 540000;
     while (true) {
       await delay(1000);
       const status = await page.evaluate(() => ({
@@ -335,6 +372,7 @@ async function replay(browser, server, info, folder, englishOnly) {
         state:document.getElementById("state").textContent,
         busy:!!window.player?.running || !!window.player?.nodes.size, done:run.done,
         pending:window.player?.queue.length, last:run.commits?.at(-1)?.end,
+        remaining:window.player?.remaining,
         render:run.render && run.render.onset - run.start,
         tail:window.player?.context ? player.until - player.context.currentTime : 0,
       }));
@@ -354,7 +392,7 @@ async function replay(browser, server, info, folder, englishOnly) {
       run.inputPcm = await window.inputDigest();
       return run;
     });
-    save("run.json", {...run, mem, info, args, errors, serverPid:server.pid, endInfo:await health()});
+    save("run.json", {...run, playback, mem, info, args, errors, serverPid:server.pid, endInfo:await health()});
     assert.equal(run.inputPcm.packets, run.packets);
     assert.equal(run.inputPcm.samples, run.elapsed * 16);
     if (exact) assert.equal(run.inputPcm.sha256, exact.sha256, "ASR input differs from original WAV");
@@ -389,6 +427,11 @@ async function replay(browser, server, info, folder, englishOnly) {
     if (run.rounds.length > ends.length && run.rounds.at(-1).final) ends.push(run.elapsed);
     assert.deepEqual(run.rounds.map(r => r.end), ends);
     assert(!run.speech.some(e => e.phase === "error"));
+    if (model && playback === "natural") {
+      assert(run.blocks.every(b => b.speed === 1 && b.frames === b.rawFrames));
+      assert(run.mt.every(m => m.speech_budget == null));
+      assert(run.speech.every(e => !e.trimmed));
+    }
     if (model) assert(run.blocks.length > 0);
     console.log("done", folder, run.packets, run.rounds.length, run.mt.length, run.blocks.length, new Date());
   } finally {

@@ -1,5 +1,7 @@
 """M4 per-stream circular KV storage and causal attention over physical slots."""
 
+from pathlib import Path
+
 import mlx.core as mx
 from mlx_lm.models.cache import KVCache
 
@@ -10,46 +12,7 @@ _VECTOR = mx.fast.metal_kernel(
     input_names=["q", "keys", "values", "plan"],
     output_names=["out"],
     ensure_row_contiguous=False,
-    source="""
-    uint lane = thread_index_in_simdgroup;
-    uint group = simdgroup_index_in_threadgroup;
-    uint head = threadgroup_position_in_grid.x;
-    uint row = threadgroup_position_in_grid.y;
-    uint cap = keys_shape[2], n = q_shape[2];
-    uint end = plan[1] - n + row + 1 - (row < plan[2] ? plan[3] : 0u);
-    const device half4 *Q = reinterpret_cast<const device half4*>(
-        q + head * q_strides[1] + row * 128);
-    const device half4 *K = reinterpret_cast<const device half4*>(keys);
-    const device half4 *V = reinterpret_cast<const device half4*>(values);
-    float4 query = float4(Q[lane]) * 0.08838834764831845f;
-    float4 acc = 0.0f;
-    float peak = -1e30f, norm = 0.0f;
-    for (uint i = group; i < end; i += 32) {
-        uint physical = plan[0] + i;
-        if (physical >= cap) physical -= cap;
-        uint base = ((head/2)*cap + physical)*32 + lane;
-        float score = simd_sum(dot(query, float4(K[base])));
-        float next = max(peak, score);
-        float a = metal::fast::exp(peak - next);
-        float b = metal::fast::exp(score - next);
-        acc = acc * a + float4(V[base]) * b;
-        norm = norm * a + b;
-        peak = next;
-    }
-    threadgroup float4 partial[32*33];
-    threadgroup float2 stats[32];
-    partial[33*group + lane] = acc;
-    if (!lane) stats[group] = float2(peak, norm);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float2 s = stats[lane];
-    float weight = metal::fast::exp(s.x - simd_max(s.x));
-    float inverse = 1.0f / simd_sum(s.y * weight);
-    float4 total = simd_sum(partial[33*lane + group] * weight);
-    if (!lane) {
-        device half4 *Y = reinterpret_cast<device half4*>(out);
-        Y[(head*n + row)*32 + group] = half4(total * inverse);
-    }
-    """,
+    source=(Path(__file__).with_name("metal") / "ring_vector.metal").read_text(encoding="utf-8"),
 )
 
 # One SIMD group owns 8 queries and streams 16 keys at a time. QK and PV use
@@ -61,91 +24,7 @@ _BLOCKS = mx.fast.metal_kernel(
     output_names=["out"],
     header="#include <metal_simdgroup_matrix>\n",
     ensure_row_contiguous=False,
-    source="""
-    uint lane = thread_index_in_simdgroup;
-    uint row = ((lane >> 4) << 2) | ((lane >> 1) & 3);
-    uint col = ((lane >> 2) & 2) | (lane & 1);
-    uint head = threadgroup_position_in_grid.x;
-    uint tile = threadgroup_position_in_grid.y * 8;
-    uint n = q_shape[2], cap = keys_shape[2];
-    uint t = min(tile + row, n - 1);
-    uint end = plan[1] - n + t + 1 - (t < plan[2] ? plan[3] : 0u);
-    uint hi = min(tile + 8, n);
-    uint stop = plan[1] - n + hi - (hi <= plan[2] ? plan[3] : 0u);
-    const device half2 *Q = reinterpret_cast<const device half2*>(
-        q + head * q_strides[1] + t * 128);
-    const device half *K = keys + (head / 2) * cap * 128;
-    const device half2 *V = reinterpret_cast<const device half2*>(
-        values + (head / 2) * cap * 128);
-    simdgroup_half8x8 query[16];
-    simdgroup_float8x8 acc[16];
-    #pragma clang loop unroll(full)
-    for (uint d = 0; d < 16; ++d) {
-        half2 pair = Q[4*d + col];
-        query[d].thread_elements()[0] = pair.x;
-        query[d].thread_elements()[1] = pair.y;
-        acc[d] = simdgroup_float8x8(0.0f);
-    }
-    float peak = -1e30f, denom = 0.0f;
-    for (uint start = 0; start < stop; start += 16) {
-        simdgroup_float8x8 dots[2];
-        uint addr[2];
-        float2 logits[2];
-        float next = peak;
-        #pragma clang loop unroll(full)
-        for (uint j = 0; j < 2; ++j) {
-            // Origin and capacity are aligned to eight, including after a grow.
-            addr[j] = (plan[0] + start + j*8) % cap;
-            dots[j] = simdgroup_float8x8(0.0f);
-            #pragma clang loop unroll(full)
-            for (uint d = 0; d < 16; ++d) {
-                simdgroup_half8x8 key;
-                simdgroup_load(key, K + addr[j]*128 + d*8, 128, ulong2(0), true);
-                simdgroup_multiply_accumulate(dots[j], query[d], key, dots[j]);
-            }
-            uint index = start + j*8 + col*2;
-            float2 z = float2(dots[j].thread_elements()[0], dots[j].thread_elements()[1]);
-            // log2(e) / sqrt(head dimension)
-            z *= 0.1275174308246f;
-            logits[j] = select(float2(-1e30f), z, uint2(index,index+1) < end);
-            next = max(next, max(logits[j].x, logits[j].y));
-        }
-        next = max(next, simd_shuffle_xor(next, 1));
-        next = max(next, simd_shuffle_xor(next, 8));
-        float rescale = metal::fast::exp2(peak - next);
-        float sum = 0.0f;
-        simdgroup_half8x8 weights[2];
-        for (uint j = 0; j < 2; ++j) {
-            float2 p = metal::fast::exp2(logits[j] - next);
-            sum += p.x + p.y;
-            weights[j].thread_elements()[0] = half(p.x);
-            weights[j].thread_elements()[1] = half(p.y);
-        }
-        sum += simd_shuffle_xor(sum, 1);
-        sum += simd_shuffle_xor(sum, 8);
-        denom = denom * rescale + sum;
-        peak = next;
-        #pragma clang loop unroll(full)
-        for (uint d = 0; d < 16; ++d) {
-            acc[d].thread_elements()[0] *= rescale;
-            acc[d].thread_elements()[1] *= rescale;
-            for (uint j = 0; j < 2; ++j) {
-                bool valid = start + j*8 + row < stop;
-                half2 v = valid ? V[(addr[j]+row)*64 + d*4 + col] : half2(0);
-                simdgroup_half8x8 value;
-                value.thread_elements()[0] = v.x;
-                value.thread_elements()[1] = v.y;
-                simdgroup_multiply_accumulate(acc[d], weights[j], value, acc[d]);
-            }
-        }
-    }
-    if (tile + row >= n) return;
-    device half2 *Y = reinterpret_cast<device half2*>(out) + (head*n + t)*64;
-    for (uint d = 0; d < 16; ++d) {
-        Y[d*4 + col] = half2(acc[d].thread_elements()[0] / denom,
-                             acc[d].thread_elements()[1] / denom);
-    }
-    """,
+    source=(Path(__file__).with_name("metal") / "ring_blocks.metal").read_text(encoding="utf-8"),
 )
 
 

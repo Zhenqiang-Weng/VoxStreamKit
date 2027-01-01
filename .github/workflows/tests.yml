@@ -6,6 +6,23 @@ permissions:
   contents: read
 
 jobs:
+  native:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/native --parallel 3
+      - run: ctest --test-dir build/native --output-on-failure
+      - run: cmake --install build/native --prefix "$PWD/build/sdk"
+      - run: cmake -S native/examples/pcm -B build/pcm -DCMAKE_PREFIX_PATH="$PWD/build/sdk"
+      - run: cmake --build build/pcm
+      - run: test "$(head -c 1920 /dev/zero | build/pcm/vox-pcm | wc -c)" -eq 640
+
   unit:
     runs-on: ubuntu-latest
     strategy:

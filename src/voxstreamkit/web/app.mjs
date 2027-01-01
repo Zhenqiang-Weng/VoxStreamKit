@@ -3,6 +3,8 @@ import {upload, live} from "./audio.mjs";
 import {signal, plot} from "./visuals.mjs";
 import {LiveTranslation} from "./translation.mjs";
 import {SpeechPlayer} from "./speech.mjs";
+import {soundPanel} from "./sound-panel.mjs";
+import {plugins} from "./audio-plugins.mjs";
 
 const $ = id => document.getElementById(id);
 const wave = signal($("wave"));
@@ -45,6 +47,7 @@ const translation = new LiveTranslation(({text, pending, failed, waiting, draft,
 });
 
 const speech = new SpeechPlayer(event => {
+  if (event.phase === "fallback") notify("临时音色已过期，已改用预设音色继续朗读");
   if (event.phase === "first") {
     value("speechTime", event.receivedAt < event.committed ? "语音首包已预取" :
       "语音首包 " + Math.round(event.at - event.committed) + " ms");
@@ -54,11 +57,23 @@ const speech = new SpeechPlayer(event => {
     if (active) active.speechFailed = true;
     notify("本句朗读失败，字幕继续更新");
   }
-});
-translation.onCommit = span => speech.enqueue(span);
-translation.onPrepare = (span, signal, question) => speech.prepare(span, signal, question);
+}, {natural:true});
+const sound = soundPanel(speech, () => active, notify);
+translation.onCommit = span => speech.enqueue(speech.voices.mark(span));
+translation.fullSpeech = speech.natural;
+translation.onPrepare = (span, signal, question) => speech.prepare(speech.voices.mark(span), signal, question);
 translation.speechBusy = () => speech.running;
 translation.planSpeech = (...args) => speech.plan(...args);
+$("playMode").onchange = () => {
+  const natural = $("playMode").value === "natural";
+  if (speech.natural === natural) return;
+  // Invalidate private previews and refresh only the uncommitted request.
+  // Everything already enqueued owns its original playback policy.
+  speech.setNatural(natural);
+  translation.setFullSpeech(natural);
+  notify(natural ? "下一句起完整翻译，按 1.00× 播放" :
+    "下一句起按积压调整译文长度和语速，最高 1.90×");
+};
 translation.onLanguageChange = () => {
   show("speechTime", false);
   return speech.switchLanguage();
@@ -71,6 +86,7 @@ function stopSpeech() {
   translation.spoken = false;
   translation.clearForecast();
   speech.disable();
+  sound.display();
   $("speak").setAttribute("aria-pressed", "false");
   $("speak").title = "朗读新定稿的译文";
   show("speechTime", false);
@@ -80,13 +96,15 @@ $("speak").onclick = async () => {
   try {
     await speech.enable();
     if (!speech.context) return;
+    sound.display();
     translation.spoken = true;
     $("speak").setAttribute("aria-pressed", "true");
     $("speak").title = "关闭朗读";
-    notify("按已确认的分句朗读，积压时自动加速。麦克风模式建议佩戴耳机");
+    notify(speech.natural ? "完整译文按顺序原速播放。使用麦克风时建议佩戴耳机" :
+      "已启用自适应追赶。使用麦克风时建议佩戴耳机");
   } catch {
     stopSpeech();
-    notify("无法开启语音播放");
+    notify("无法开启语音播放，请检查音频设备中的译音输出");
   }
 };
 
@@ -122,8 +140,10 @@ async function checkService() {
     if (!response.ok) throw new Error("offline");
     health = await response.json();
     translation.useDrafts = !!health.m4_translation;
+    translation.experimentalScheduling = !!health.experimental_mt_scheduling;
     translation.useContext = !!health.m4_translation;
     show("speak", !!health.tts);
+    show("followOptions", !!health.tts?.follow_voice);
     speech.parallel = Math.min(2, health.tts?.capacity ?? 1);
     if (!health.tts && speech.context) stopSpeech();
     setLanguages(health.translation_targets);
@@ -150,6 +170,7 @@ function state(label, mode = "busy") {
   value("state", label);
   $("deck").dataset.mode = mode;
   wave.live(mode === "live");
+  if (mode !== "live" || active?.results.mode !== "mic") show("inputLevel", false);
   for (const id of ["record", "upload", "example"]) show(id, !active);
   show("stop", !!active?.stop && mode === "live");
   show("cancel", !!active);
@@ -226,18 +247,27 @@ async function start(mode, file) {
   const results = new Results(mode, Number($("threshold").value));
   const job = {
     results, signal:controller.signal, fusion:$("fusion").value,
+    silenceMs:Number($("silenceMs").value), silenceDb:Number($("threshold").value),
+    microphone:sound.settings(), playback:speech, plugins,
+    followVoice:!!(health?.tts?.follow_voice && speech.context && $("followVoice").value),
     state: (text, style) => { if (active === job) state(text, style); },
     input(rms) {
       if (active !== job) return;
       wave.meter(rms);
+      if (mode === "mic") sound.level(rms);
       timer(results.samples * 1000 / RATE);
     },
     update(event) {
       if (active !== job) return;
       results.update(event, performance.now());
+      if (event.speaker) speech.voices.update(event.speaker);
+      if (event.idle) return;
+      if (event.type === "done") speech.finishInput();
       if (results.uploaded) timer(results.duration);
       if (event.type !== "ready") render();
-      translation.update(results.confirmed, event.type === "done", results.draft);
+      const quietMs = mode === "mic" && job.silenceMs ? results.quietMs : 0;
+      translation.update(results.confirmed, event.type === "done", results.draft,
+        event.endpoint === "silence", quietMs);
     },
     cancel() {
       controller.abort();
@@ -318,18 +348,7 @@ $("csv").onclick = () => {
   save("voxstreamkit-rounds.csv", "\uFEFF" + [names,...data.rounds.map(columns)].map(r => r.join(",")).join("\r\n"));
 };
 $("explain").onclick = () => $("timing").showModal();
-$("settings").onclick = async () => {
-  $("options").showModal();
-  try {
-    const devices = await navigator.mediaDevices.enumerateDevices();
-    const select = $("device"), selected = select.value;
-    select.length = 1;
-    for (const d of devices.filter(d => d.kind === "audioinput" && d.deviceId && d.deviceId !== "default")) {
-      select.add(new Option(d.label || "麦克风 " + select.length, d.deviceId));
-    }
-    if (Array.from(select.options).some(o => o.value === selected)) select.value = selected;
-  } catch { /* Device names may be unavailable until permission is granted. */ }
-};
+$("settings").onclick = () => $("options").showModal();
 for (const button of document.querySelectorAll("[data-close]")) {
   button.onclick = () => button.closest("dialog").close();
 }

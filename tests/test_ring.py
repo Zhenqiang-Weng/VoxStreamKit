@@ -1,6 +1,7 @@
 """Numerical checks on M4 for the circular KV cache and blocked attention."""
 
 import os
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -9,6 +10,40 @@ pytestmark = pytest.mark.skipif(
     "mlx-ring" not in os.getenv("VOXSTREAMKIT_TEST_DEVICES", "").split(","),
     reason="Requires the opt-in M4 Metal runtime",
 )
+
+
+def test_initial_prompt_is_private_to_each_empty_ring():
+    import mlx.core as mx
+
+    from voxstreamkit.backends.mlx_backend import MLXBackend
+    from voxstreamkit.decoding import Decoder
+
+    model = MLXBackend.__new__(MLXBackend)
+    model.m4_ring = True
+    model.lm = SimpleNamespace(layers=[None, None])
+    head = (14, 20, 21)
+    model.prompt = SimpleNamespace(before_audio=head)
+    origin = model.new_cache()
+    tokens = mx.ones((1, 8, len(head), 128), dtype=mx.float16)
+    for layer in origin:
+        layer.append(tokens, -tokens)
+    model._prompt_kv = model.snapshot(origin, 0, head)
+    left, right = Decoder(model), Decoder(model)
+    assert left.has_head and right.has_head
+    assert left.cached_audio == right.cached_audio == 0
+    assert not model.seed_prompt(left.cache)
+    model.crop(left.cache, 0)
+    for layer in left.cache:
+        layer.append(-tokens, tokens)
+    other = model.new_cache()
+    assert model.seed_prompt(other)
+    for cache in (right.cache, other):
+        for layer in cache:
+            assert layer.offset == len(head)
+            assert mx.array_equal(layer.keys, tokens).item()
+            assert mx.array_equal(layer.values, -tokens).item()
+    model.prompt.before_audio = (14, 19, 21)
+    assert not Decoder(model).has_head
 
 
 @pytest.mark.parametrize(

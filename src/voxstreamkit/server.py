@@ -33,6 +33,7 @@ from starlette.datastructures import Headers
 from . import __version__
 from .backends import load_backend, resolve_backend
 from .batching import BusyError, DynamicBatcher
+from .speakers import LiveVoice, VoiceStream
 from .stream import SAMPLE_RATE, StreamConfig
 from .translation import LANGUAGES, translation_service
 from .tts import speech_service
@@ -131,6 +132,7 @@ class SpeechResponse(StreamingResponse):
                 "X-Audio-Encoding": "pcm_s16le",
                 "X-Sample-Rate": str(worker.backend.sample_rate),
                 "X-Channels": str(worker.backend.channels),
+                "X-Voice-Source": "live" if isinstance(voice, LiveVoice) else "configured",
                 "Cache-Control": "no-store",
                 "X-Accel-Buffering": "no",
             },
@@ -168,6 +170,8 @@ def _format(config):
         channels=1,
         chunk_ms=config.chunk_ms,
         commit_ms=config.commit_ms or config.chunk_ms,
+        silence_ms=config.silence_ms,
+        silence_db=config.silence_db,
         rollback_tokens=config.rollback_tokens,
         draft_tokens=config.draft_tokens,
         preview_cache=config.preview_cache,
@@ -222,10 +226,13 @@ async def _receive(ws, queue, chunk_bytes, timeout):
         finishing = True
 
 
-async def _socket_chunks(queue):
+async def _socket_chunks(queue, voices=None):
     while (item := await queue.get()) is not None:
         data, received = item
-        yield np.frombuffer(data, dtype="<i2"), received
+        pcm = np.frombuffer(data, dtype="<i2")
+        if voices:
+            voices.feed(pcm)
+        yield pcm, received
 
 
 async def _file_chunks(pcm, config, request=None):
@@ -270,6 +277,12 @@ async def _updates(session, chunks):
         )
         if e.handoff:
             message["handoff"] = asdict(e.handoff)
+        if e.endpoint:
+            message["endpoint"] = "silence"
+        if e.idle:
+            message["idle"] = True
+        if e.turn_ms is not None:
+            message["turn_ms"] = e.turn_ms
         if e.stats and session.timing:
             message["replayed_audio"] = e.stats.replayed_audio
             message["retry_tokens"] = e.stats.retry_tokens
@@ -278,9 +291,11 @@ async def _updates(session, chunks):
     yield dict(type="done", duration_ms=duration_ms, segments=segments, limit_hit=capped)
 
 
-async def _send(ws, queue, session, timeout):
+async def _send(ws, queue, session, timeout, voices=None):
     handoff_ms = 0.0
-    async for message in _updates(session, _socket_chunks(queue)):
+    async for message in _updates(session, _socket_chunks(queue, voices)):
+        if voices:
+            voices.annotate(message)
         async with asyncio.timeout(timeout):
             timing = session.timing
             if timing:
@@ -329,11 +344,11 @@ class _FileStream(StreamingResponse):
             self.session.close()
 
 
-async def _exchange(ws, session, timeout):
+async def _exchange(ws, session, timeout, voices=None):
     queue = asyncio.Queue(maxsize=8)
     chunk = session.config.chunk_ms * SAMPLE_RATE // 1000
     reader = asyncio.create_task(_receive(ws, queue, 2 * chunk, timeout))
-    writer = asyncio.create_task(_send(ws, queue, session, timeout))
+    writer = asyncio.create_task(_send(ws, queue, session, timeout, voices))
     try:
         done, _ = await asyncio.wait((reader, writer), return_when=asyncio.FIRST_COMPLETED)
         if reader in done and reader.result() == "cancel":
@@ -370,8 +385,13 @@ def create_app(
     model_dir=None,
     translation_model=None,
     m4_translation=False,
+    experimental_mt_scheduling=False,
     tts_model=None,
     tts_threads=1,
+    tts_low_memory=False,
+    tts_reference=None,
+    tts_reference_start=0.0,
+    tts_speaker_model=None,
     tts_loader=None,
     backend="auto",
     device="auto",
@@ -395,6 +415,19 @@ def create_app(
     loader=None,
 ):
     """ASGI factory. The ASR worker and optional translation process own separate models."""
+    if experimental_mt_scheduling and not m4_translation:
+        raise ValueError("--experimental-mt-scheduling requires --m4-translation")
+    if tts_low_memory and (tts_model is None or tts_loader is not None):
+        raise ValueError("--tts-low-memory requires the built-in --tts-model backend")
+    if tts_reference is not None and (tts_model is None or tts_loader is not None):
+        raise ValueError("--tts-reference requires the built-in --tts-model backend")
+    if tts_reference_start and tts_reference is None:
+        raise ValueError("--tts-reference-start requires --tts-reference")
+    if tts_speaker_model is not None:
+        if tts_model is None or tts_loader is not None:
+            raise ValueError("--tts-speaker-model requires the built-in --tts-model backend")
+        if tts_reference is not None:
+            raise ValueError("Choose either --tts-speaker-model or --tts-reference")
     if idle_timeout <= 0 or max_upload_mib <= 0:
         raise ValueError("Timeout and upload limit must be positive")
     limit = max_upload_mib * 1024**2
@@ -439,9 +472,23 @@ def create_app(
                     latency_guard=latency_guard,
                 ) as engine,
                 translation_service(
-                    translation_model, language, max_sessions, m4=m4_translation, engine=engine
+                    translation_model,
+                    language,
+                    max_sessions,
+                    m4=m4_translation,
+                    engine=engine,
+                    experimental_scheduling=experimental_mt_scheduling,
                 ) as translator,
-                speech_service(tts_model, tts_threads, max_sessions, tts_loader) as speech,
+                speech_service(
+                    tts_model,
+                    tts_threads,
+                    max_sessions,
+                    tts_loader,
+                    low_memory=tts_low_memory,
+                    reference=tts_reference,
+                    reference_start=tts_reference_start,
+                    speaker_model=tts_speaker_model,
+                ) as speech,
             ):
                 if defer_warmup:
                     await engine.prime()
@@ -498,6 +545,7 @@ def create_app(
             language=language,
             translation_targets=translator.targets if translator else {},
             m4_translation=bool(translator and translator.m4),
+            experimental_mt_scheduling=experimental_mt_scheduling,
             tts=app.state.speech.info() if app.state.speech else None,
             translation_priority=translator.priority.metrics()
             if translator and translator.priority
@@ -515,11 +563,14 @@ def create_app(
         text = request.text.strip()
         if not text or request.language not in LANGUAGES:
             raise HTTPException(422, "Expected non-empty text and a supported language")
-        if request.voice is not None and request.voice not in speech.backend.voices:
-            raise HTTPException(422, "Unknown voice")
+        voice = request.voice
+        if voice is not None and voice not in speech.backend.voices:
+            voice = speech.speakers.prompts.get(voice) if speech.speakers else None
+            if voice is None:
+                raise HTTPException(422, "Unknown voice")
         if speech.active >= speech.capacity:
             raise HTTPException(503, "Speech queue full", headers={"Retry-After": "1"})
-        return SpeechResponse(speech, text, request.language, request.voice, request.playback_id)
+        return SpeechResponse(speech, text, request.language, voice, request.playback_id)
 
     @app.post("/v1/text/translations")
     async def translate(request: TranslationRequest, http: Request) -> Translation:
@@ -614,19 +665,36 @@ def create_app(
                 session.close()
 
     @app.websocket("/v1/audio/stream")
-    async def stream(ws: WebSocket, fusion_rounds: int | None = None):
+    async def stream(
+        ws: WebSocket,
+        fusion_rounds: int | None = None,
+        follow_voice: bool = False,
+        silence_ms: int | None = None,
+        silence_db: int | None = None,
+    ):
         await ws.accept()
         session = None
+        voices = None
+        drain = False
         code = 1000
         message = None
         try:
             try:
-                session = app.state.engine.open(fusion_rounds)
+                session = app.state.engine.open(
+                    fusion_rounds, silence_ms=silence_ms, silence_db=silence_db
+                )
             except ValueError as exc:
                 raise _InputError(str(exc)) from exc
+            if follow_voice:
+                speech = app.state.speech
+                if speech is None or speech.speakers is None:
+                    raise _InputError("Speaker following disabled")
+                voices = VoiceStream(speech.speakers)
             await ws.send_json(_ready(session, language))
-            if await _exchange(ws, session, idle_timeout) == "cancelled":
+            if await _exchange(ws, session, idle_timeout, voices) == "cancelled":
                 message = {"type": "cancelled"}
+            else:
+                drain = True
         except WebSocketDisconnect:
             return
         except BusyError as exc:
@@ -637,6 +705,8 @@ def create_app(
             LOG.exception("WebSocket recognition failed")
             code, message = 1011, dict(type="error", detail="Recognition failed")
         finally:
+            if voices:
+                voices.close(drain)
             if session is not None:
                 session.close()
         try:
@@ -670,6 +740,28 @@ def main(argv=None):
     p.add_argument("--tts-model", help="Parent directory of the two MOSS-TTS-Nano ONNX folders")
     p.add_argument("--tts-threads", type=int, default=1, help="CPU threads per TTS operation")
     p.add_argument(
+        "--tts-speaker-model",
+        metavar="ONNX",
+        help="Enable opt-in live speaker following on WebSocket streams",
+    )
+    p.add_argument(
+        "--tts-reference",
+        metavar="WAV",
+        help="Use one authorized local speaker as the server-wide default (2–6 s of PCM16 WAV)",
+    )
+    p.add_argument(
+        "--tts-reference-start",
+        type=float,
+        default=0.0,
+        metavar="SECONDS",
+        help="Start of the single-speaker excerpt in --tts-reference",
+    )
+    p.add_argument(
+        "--tts-low-memory",
+        action="store_true",
+        help="Reduce MOSS ONNX memory use at the cost of potentially slower first packets",
+    )
+    p.add_argument(
         "--translation-model",
         help="Optional local HY-MT1.5-1.8B MLX directory for live text translation",
     )
@@ -677,6 +769,11 @@ def main(argv=None):
         "--m4-translation",
         action="store_true",
         help="Fuse INT4 translation projections and verify draft tokens on Apple M4",
+    )
+    p.add_argument(
+        "--experimental-mt-scheduling",
+        action="store_true",
+        help="Try wider ASR arrival margins and alternate speech forecasts with --m4-translation",
     )
     p.add_argument(
         "--mlx-bits",

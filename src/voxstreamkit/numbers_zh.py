@@ -11,7 +11,8 @@ _CHARS = "".join(_DIGITS) + "".join(_SCALE)
 _MEASURE = re.compile(f"[{_CHARS}]+(?=[年月日号时分秒岁届米元吨克度次路多余万亿])")
 
 
-def _integer(s):
+def parse_integer(s: str) -> str:
+    """Convert Chinese numeral characters, leaving ambiguous integers unchanged."""
     if all(c in _DIGITS for c in s):
         return "".join(_DIGITS[c] for c in s)
     value, previous, digit = 0, 10000, None
@@ -53,6 +54,6 @@ def format_numbers(text: str, *, stable=False) -> str:
             return s
         if before and before in "第几数两点":
             return s
-        return _integer(s)
+        return parse_integer(s)
 
     return _MEASURE.sub(render, text)

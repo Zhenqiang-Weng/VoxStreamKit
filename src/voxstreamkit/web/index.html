@@ -51,6 +51,7 @@
         <select id="target" aria-label="翻译目标语言"></select>
         <svg aria-hidden="true" class="small"><use href="#i-next"/></svg>
       </label>
+      <button id="soundSettings" class="light" title="音频设备" aria-label="音频设备"><svg><use href="#i-activity"/></svg><span>音频设备</span></button>
       <button id="settings" class="light" title="识别设置" aria-label="识别设置"><svg><use href="#i-settings"/></svg><span>识别设置</span></button>
     </div>
   </div>
@@ -58,7 +59,7 @@
   <section class="deck" aria-label="音频输入" id="deck">
     <canvas id="wave" aria-hidden="true"></canvas>
     <div class="controls">
-      <div class="source"><i></i><span id="state" role="status">等待输入</span><span id="source" dir="auto"></span></div>
+      <div class="source"><i></i><span id="state" role="status">等待输入</span><span id="source" dir="auto"></span><span id="inputLevel" hidden></span></div>
       <div id="clock" role="timer"><span id="time">00:00</span><span id="fraction">.0</span></div>
       <div class="actions">
         <button id="record" class="primary"><svg><use href="#i-mic"/></svg>开始录音</button>
@@ -114,6 +115,14 @@
           <button id="downloadTranslation" title="下载译文" aria-label="下载译文" disabled><svg><use href="#i-down"/></svg></button>
         </div>
       </div>
+      <div id="playback" hidden>
+        <select id="playMode" aria-label="译音播放方式" title="从下一句生效，保留已排队的译音">
+          <option value="natural" selected>原速完整播放</option>
+          <option value="adaptive">自适应追赶</option>
+        </select>
+        <span id="queueStatus">等待译文</span>
+        <button id="pauseSpeech" class="link" aria-pressed="false">暂停</button>
+      </div>
       <div id="translation" tabindex="0" dir="auto" aria-label="译文" hidden></div>
       <div class="empty" id="translationEmpty">
         <svg viewBox="0 0 134 92" aria-hidden="true">
@@ -156,20 +165,65 @@
     <span class="privacy"><svg><use href="#i-shield"/></svg>服务端不保留录音</span>
   </footer>
 </main>
+<dialog id="sound" aria-labelledby="soundTitle">
+  <div class="section-head"><h2 id="soundTitle">音频设备</h2><button data-close aria-label="关闭"><svg><use href="#i-close"/></svg></button></div>
+  <fieldset id="microphoneOptions">
+    <legend>麦克风</legend>
+    <div class="device-row">
+      <select aria-label="麦克风" id="device"><option value="">系统默认设备</option></select>
+      <button id="micTest" class="light">测试拾音</button>
+    </div>
+    <div class="level-row">
+      <meter id="micMeter" min="-72" max="0" value="-72" aria-label="麦克风电平"></meter>
+      <output id="micDB">— dBFS</output>
+    </div>
+    <div class="filters">
+      <label><input id="echo" type="checkbox" checked>回声消除</label>
+      <label><input id="denoise" type="checkbox" checked>降噪</label>
+      <label><input id="autoGain" type="checkbox" checked>自动增益</label>
+    </div>
+  </fieldset>
+  <p id="micHelp">测试持续 10 秒，仅在本机检测电平。关闭窗口即停止。</p>
+  <hr>
+  <label for="outputDevice">译音输出</label>
+  <div class="device-row">
+    <select id="outputDevice"><option value="">系统默认设备</option></select>
+    <button id="outputTest" class="light">播放提示音</button>
+  </div>
+  <div class="volume-row">
+    <label for="speechVolume">译音音量</label>
+    <input id="speechVolume" type="range" min="0" max="100" value="100">
+    <output id="volumeText">100%</output>
+  </div>
+  <p id="soundInfo" role="status"></p>
+  <button class="primary" data-close>完成</button>
+</dialog>
 <dialog id="options">
   <div class="section-head"><h2>识别设置</h2><button data-close aria-label="关闭"><svg><use href="#i-close"/></svg></button></div>
-  <label>麦克风<select id="device"><option value="">系统默认设备</option></select></label>
   <label>开口检测阈值<select id="threshold">
     <option value="-54">安静环境（−54 dBFS）</option>
     <option value="-48" selected>常规环境（−48 dBFS）</option>
     <option value="-36">嘈杂环境（−36 dBFS）</option>
   </select></label>
-  <p>仅用于估算实时输入的开口时间，不裁剪音频。</p>
+  <label>麦克风静音定稿<select id="silenceMs">
+    <option value="600">停顿 0.6 秒</option>
+    <option value="1000" selected>停顿 1 秒</option>
+    <option value="1600">停顿 1.6 秒</option>
+    <option value="0">关闭</option>
+  </select></label>
+  <p>停顿后确认末尾文字并提交翻译，继续听下一句。轻声说话时可降低开口阈值。</p>
   <label>候选融合<select id="fusion">
     <option value="">跟随服务端</option><option value="0">关闭</option>
     <option value="3">3 轮</option><option value="4">4 轮</option><option value="5">5 轮</option>
   </select></label>
   <p>融合最近几轮的识别候选。开启后会关闭该会话的预览缓存。</p>
+  <div id="followOptions" hidden>
+    <label>同传音色<select id="followVoice">
+      <option value="">语言预设</option>
+      <option value="1">跟随说话人</option>
+    </select></label>
+    <p>仅用于获授权的实时音频。开启朗读后，从停顿后的 2.4 秒原声提取音色。结束后保留片刻以播完译文。</p>
+  </div>
   <button class="primary" data-close>完成</button>
 </dialog>
 <dialog id="history">

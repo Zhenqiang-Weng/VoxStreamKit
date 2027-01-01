@@ -219,10 +219,18 @@ class DynamicBatcher:
             await asyncio.get_running_loop().run_in_executor(self.pool, self._unload)
             self.pool.shutdown()
 
-    def open(self, fusion_rounds: int | None = None) -> Session:
+    def open(
+        self, fusion_rounds: int | None = None, *, silence_ms=None, silence_db=None
+    ) -> Session:
         if self.task is None or self.task.done() or len(self.sessions) >= self.max_sessions:
             raise BusyError("No free ASR session")
         cfg = self.config
+        if silence_ms is not None or silence_db is not None:
+            cfg = replace(
+                cfg,
+                silence_ms=cfg.silence_ms if silence_ms is None else silence_ms,
+                silence_db=cfg.silence_db if silence_db is None else silence_db,
+            )
         if fusion_rounds is not None:
             cfg = replace(
                 cfg,
@@ -331,7 +339,12 @@ class DynamicBatcher:
             if job.session.config.fast_rollover and job.result and not job.session.closed:
                 event = job.result[-1]
                 cfg = job.session.config
-                if not event.final and event.end_ms % (cfg.chunk_ms * cfg.window_chunks) == 0:
+                end = event.turn_ms if event.turn_ms is not None else event.end_ms
+                if (
+                    not event.final
+                    and not event.idle
+                    and end % (cfg.chunk_ms * cfg.window_chunks) == 0
+                ):
                     stream = self.streams[job.session]
                     job.prepare = bool(stream.sealed_overlap)
                     if stream.rollover_due and job.session.next_due:
@@ -584,7 +597,10 @@ class DynamicBatcher:
                 job.session.next_rollover = job.closing_window
                 if self.ring_guard and job.result:
                     cfg = job.session.config
-                    end = job.result[-1].end_ms
+                    event = job.result[-1]
+                    end = event.turn_ms if event.turn_ms is not None else event.end_ms
+                    if event.final and event.turn_ms is not None:
+                        end = 0
                     job.session.next_confirm = (end + cfg.chunk_ms) % (
                         cfg.commit_ms or cfg.chunk_ms
                     ) == 0

@@ -1,4 +1,5 @@
 import {PACKET, RATE, pcm16, sse, wav} from "./session.mjs";
+import {browserPickup, openCapture} from "./capture.mjs";
 
 async function problem(response) {
   if (response.status === 503) return new Error("识别服务繁忙，请稍后再试。");
@@ -39,22 +40,11 @@ export async function upload(job, file, limit) {
   throw new Error("响应提前结束，已保留确认文字。");
 }
 
-async function getMicrophone(signal) {
-  const deviceId = document.querySelector("#device").value;
-  const media = await navigator.mediaDevices.getUserMedia({
-    audio: {channelCount:1, ...(deviceId ? {deviceId:{exact:deviceId}} : {})},
-  });
-  if (signal.aborted) {
-    media.getTracks().forEach(track => track.stop());
-    signal.throwIfAborted();
-  }
-  return media;
-}
-
 export async function live(job) {
   const {signal, results, state, update} = job;
   const mic = results.mode === "mic";
-  if (mic && (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode)) {
+  const native = !job.plugins?.pickup || job.plugins.pickup === browserPickup;
+  if (mic && ((native && !navigator.mediaDevices?.getUserMedia) || !window.AudioWorkletNode)) {
     throw new Error("麦克风需要支持音频采集的浏览器，请使用 localhost、127.0.0.1 或 HTTPS。");
   }
   // Start the audio context inside the click gesture, before any network requests.
@@ -63,7 +53,7 @@ export async function live(job) {
   const release = () => {
     clearTimeout(timer);
     clearTimeout(deadline);
-    if (media) media.getTracks().forEach(track => track.stop());
+    media?.close();
     if (capture) { capture.port.close(); capture.disconnect(); }
     source?.disconnect();
     if (context.state !== "closed") context.close().catch(() => {});
@@ -78,7 +68,7 @@ export async function live(job) {
       state("等待麦克风授权");
       await context.audioWorklet.addModule("./demo/capture.js");
       signal.throwIfAborted();
-      media = await getMicrophone(signal);
+      media = await openCapture({...job.plugins, context, signal, settings:job.microphone, playback:job.playback});
     } else {
       state("加载示例");
       const response = await fetch("./demo/sample.wav", {signal});
@@ -91,6 +81,11 @@ export async function live(job) {
     const url = new URL("./v1/audio/stream", location.href);
     url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
     if (job.fusion) url.searchParams.set("fusion_rounds", job.fusion);
+    if (job.followVoice) url.searchParams.set("follow_voice", "1");
+    if (mic && job.silenceMs) {
+      url.searchParams.set("silence_ms", job.silenceMs);
+      url.searchParams.set("silence_db", job.silenceDb);
+    }
     ws = new WebSocket(url);
     await new Promise((resolve, reject) => {
       let finishing = false;
@@ -117,7 +112,7 @@ export async function live(job) {
         if (signal.aborted || finishing || ws.readyState !== WebSocket.OPEN) return;
         finishing = true;
         clearTimeout(timer);
-        media?.getTracks().forEach(track => track.stop());
+        media?.close();
         source.disconnect();
         if (context.state !== "closed") context.suspend().catch(() => {});
         state("正在定稿");
@@ -133,14 +128,17 @@ export async function live(job) {
           else send(data.pcm, performance.now() - 1000 * (context.currentTime - data.start));
         };
         capture.onprocessorerror = () => fail("麦克风音频处理失败。");
-        source = context.createMediaStreamSource(media);
+        source = media.node;
         source.connect(capture).connect(context.destination);
         const stop = () => {
           if (finishing || signal.aborted) return;
           state("正在收尾");
           capture.port.postMessage("flush");
         };
-        media.getAudioTracks()[0].onended = stop;
+        if (media.track) {
+          media.track.onended = stop;
+          if (media.track.readyState === "ended") return stop();
+        }
         job.stop = stop;
         state("录音中", "live");
       }

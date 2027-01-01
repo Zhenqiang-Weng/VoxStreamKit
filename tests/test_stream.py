@@ -218,6 +218,22 @@ def test_rollover_carries_prompt_without_showing_it_again():
     assert events[-1].stats.replayed_audio == 1
 
 
+def test_silence_after_rollover_releases_hidden_context_before_the_next_turn():
+    backend = Spy(b"ab", b"cd", b"ef", b"gh", b"new")
+    config = StreamConfig(segment_ms=3000, overlap_ms=1000, rollback_tokens=0, silence_ms=1000)
+    stream = Stream(backend, config)
+    turn = stream.feed(np.ones(48000, dtype=np.float32))
+    turn += stream.feed(np.zeros(32000, dtype=np.float32))
+    assert [e.text for e in turn if e.final] == ["abcdef", "gh"]
+    assert turn[-2].endpoint and turn[-2].context_tokens == 2
+    assert turn[-1].idle and turn[-1].end_ms == 5000
+    assert len(backend.inputs) == 4
+    stream.feed(np.ones(160, dtype=np.float32))
+    (tail,) = stream.finish()
+    assert tail.text == "new" and tail.context_tokens == 0 and tail.end_ms == 5010
+    assert backend.prefills[-1] == [1, 2, 105, 3, 4]
+
+
 def test_exact_end_without_rollover_never_loses_unconfirmed_suffix():
     s = Stream(Spy(b"a", b"ab"), StreamConfig(segment_ms=2000, overlap_ms=1000))
     events = s.feed(np.zeros(32000)) + s.finish()
@@ -659,6 +675,39 @@ def test_draft_falls_back_for_plain_backend_and_preserves_joint_commit_clock():
     assert len(model.drafts) == 4
     with pytest.raises(ValueError, match="draft_tokens"):
         StreamConfig(draft_tokens=-1)
+
+
+@pytest.mark.parametrize("gap_ms", [200, 400, 600, 800, 3800])
+def test_idle_gap_restarts_confirmations_without_reusing_padded_audio(echo, gap_ms):
+    echo.supports_preview_cache = True
+
+    def encode(pcm, state):
+        # The first 200 and 400 ms both pad to 500 ms (seven positions).
+        # Capturing a KV prefix on the first preview leaves no query on the second.
+        full, tail = divmod(max(8000, len(pcm)), 16000)
+        available = 13 * full + (tail // 160 + 7) // 8
+        width = available - state.kv_hits
+        assert width > 0
+        keys = np.zeros((1, 1, width, 2))
+        state.attention(0, keys, keys, np.concatenate)
+        state.blocks = np.zeros(1)
+        return np.full((width, 1), ord("B"))
+
+    echo.encode_incremental = encode
+    cfg = StreamConfig(
+        chunk_ms=200, window_chunks=20, commit_ms=1000, silence_ms=1000, preview_cache=True
+    )
+    stream = Stream(echo, cfg)
+    for i in range(2):
+        gap = stream.feed(np.zeros(16 * gap_ms))
+        assert all(e.idle and e.turn_ms == 0 for e in gap)
+        voice = stream.feed(np.ones(19200))
+        assert [e.turn_ms for e in voice] == [200, 400, 600, 800, 1000, 1200]
+        assert [e.stats.cached_encoder_kv for e in voice] == [0, 0, 0, 0, 0, 13]
+        pause = stream.feed(np.zeros(16000))
+        assert pause[-1].endpoint and pause[-1].segment == i
+        assert pause[-1].end_ms == (i + 1) * (gap_ms + 2200)
+    assert stream.finish() == []
 
 
 def test_preview_boundary_finish_recomputes_full_audio_and_never_publishes_draft(echo):

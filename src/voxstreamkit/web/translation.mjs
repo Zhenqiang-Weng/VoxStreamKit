@@ -78,6 +78,19 @@ export class LiveTranslation {
     this.onIdle?.();
   }
 
+  setFullSpeech(full) {
+    if (this.fullSpeech === full) return;
+    this.fullSpeech = full;
+    if (!this.spoken || !this.target) return;
+    this.cancel();
+    // A cached draft can become final without changing its source range
+    // (e.g. on a silence endpoint). Refresh it under the new policy.
+    for (let i = this.nextCommit; i < this.spans.length; i++) {
+      this.spans[i].replies.delete(this.target);
+    }
+    return this.run();
+  }
+
   switchTarget(target, confirmed = this.source, final = this.final) {
     // The selector can be refreshed while the new translation is in flight.
     // An identical notification must not cancel its pending speech cursor.
@@ -225,25 +238,25 @@ export class LiveTranslation {
     this.candidate = null;
   }
 
-  plan(source, end) {
+  plan(source, end, start, expectQuestion = false) {
     if (!this.spoken || !this.planSpeech) return;
     // The preview may end in a spurious period. Use only a strong boundary
     // or a second confirmed clause as evidence for a closely following turn.
     const after = (this.source + this.preview).slice(end);
-    const nextReady = /[？！?!]/u.test(after) || this.source.length > end &&
+    const nextReady = expectQuestion || /[？！?!]/u.test(after) || this.source.length > end &&
       nextSpan(this.source.slice(end), true).sealed;
-    return this.planSpeech(source, this.target, nextReady, this.pace);
+    return this.planSpeech(source, this.target, nextReady, this.pace, {start, end});
   }
 
-  // Use idle translation time for one long clause seen in two consecutive
-  // previews. It is never attached to the caption cache before verification.
-  anticipate(preview) {
+  // A forecast stays private until the final source and context match.
+  anticipate(preview, quietMs) {
     const pending = this.forecast;
     const last = this.candidate;
     if (pending) {
       const {item, span} = pending;
       const body = item.span.slice(item.carry);
-      if (!this.spoken || !(item.sealed || this.final ? span === body + (item.handoff ?? "") : span.startsWith(body))) {
+      const changed = pending.pause && !item.sealed && !this.final && body + preview !== span;
+      if (changed || !this.spoken || !(item.sealed || this.final ? span === body + (item.handoff ?? "") : span.startsWith(body))) {
         this.clearForecast();
       } else if (item.sealed || this.final || pending.question) return;
     }
@@ -270,7 +283,8 @@ export class LiveTranslation {
     // Observe the first match even while some of the body is still a draft.
     // Check the confirmed share only when actually admitting GPU work.
     const following = extended.slice(span.length, span.length + 2);
-    this.candidate = {item, span, following};
+    const repeats = last?.item === item && last.span === span ? last.repeats + 1 : 1;
+    this.candidate = {item, span, following, repeats};
     if (last?.item !== item || (!continued && last.span !== span)) return;
     const suffix = span.slice(body.length);
     const ending = /^(?:\p{P}|[啊嗯呃][，。！？])$/u.test(suffix);
@@ -278,9 +292,18 @@ export class LiveTranslation {
     // a real boundary from the recognizer's tentative terminal punctuation.
     const sameTurn = following.length === 2 && following === last.following && last.span === span;
     const flow = this.pace >= 3 && sameTurn;
-    if (Array.from(span).length < (flow ? 10 : ending ? 12 : 18) ||
+    // An unchanged short tail during a pause can be ready long before
+    // punctuation commits. Only speculate, never move the speech cursor.
+    const steady = this.experimentalScheduling && this.planSpeech && repeats >= 3 && body.length >= 10 &&
+      /^\p{Script=Han}{1,3}[，。！？]$/u.test(suffix);
+    // While waiting for the silence endpoint, translate one stable short
+    // answer. Never prepare audio or advance the speech cursor on this hint.
+    const pause = this.experimentalScheduling && this.fullSpeech && quietMs >= 320 &&
+      repeats >= 3 && body.length >= 2 && span.length >= 6 && span.length < 18 &&
+      span === body + preview && /[。！？.?!]$/u.test(span) && !this.speechBusy?.();
+    if (!pause && (Array.from(span).length < (flow ? 10 : ending ? 12 : steady ? 14 : 18) ||
         body.length < (flow ? 6 : sameTurn ? 9 : 10) ||
-        suffix.length > body.length + Number(sameTurn)) return;
+        suffix.length > body.length + Number(sameTurn))) return;
     // A stable, longer ending can supersede a premature full stop. Compute
     // a compact alternative but require a question before using that budget.
     // A tentative stop often becomes a comma just before the question
@@ -292,6 +315,9 @@ export class LiveTranslation {
     if (anticipateQuestion && body.length < 0.6 * span.length) return;
     let replacedStop = false;
     if (this.forecast) {
+      // A tentative period often turns into a comma and then back. Don't
+      // cancel useful work for that one change without a nearby question.
+      if (this.experimentalScheduling && continued && !question && !continuing && pending.span === last.span) return;
       if (question && pending.anticipateQuestion && pending.span === span) {
         pending.question = true;
         this.prepareForecast(pending);
@@ -303,7 +329,7 @@ export class LiveTranslation {
         span.length > pending.span.length && span.startsWith(pending.span.slice(0,-1));
       if (!question && !replacedStop && !continued) return;
       this.clearForecast();
-      this.candidate = {item, span, following};
+      this.candidate = {item, span, following, repeats};
     }
     if (this.backfilling || (question && this.controller && this.translating === item)) {
       this.cancel();
@@ -312,10 +338,9 @@ export class LiveTranslation {
     if (this.controller) return;
     const controller = new AbortController();
     const context = this.contextFor(item);
-    const source = spokenSource(span.trim());
-    const plan = anticipateQuestion ? this.planSpeech(source, this.target, true, this.pace)
-      : this.plan(source, item.start + item.carry + span.length);
-    const task = {item, span, controller, context, source, plan, question, anticipateQuestion,
+    const source = this.fullSpeech ? span.trim() : spokenSource(span.trim());
+    const plan = this.plan(source, item.start + item.carry + span.length, item.start, anticipateQuestion);
+    const task = {item, span, controller, context, source, plan, question, anticipateQuestion, pause,
       continuing, replacedStop};
     this.forecast = task;
     this.onForecast?.("start", item.start, item.start + item.carry + span.length);
@@ -324,7 +349,7 @@ export class LiveTranslation {
 
   prepareForecast(task) {
     const {text, item, span, plan, controller, question} = task;
-    if (!text || this.forecast !== task || controller.signal.aborted || item.sealed || this.final) return;
+    if (task.pause || !text || this.forecast !== task || controller.signal.aborted || item.sealed || this.final) return;
     const suffix = span.slice(item.span.length - item.carry);
     const nearEnd = span.length >= 14 && /^\p{P}$/u.test(suffix);
     if (!question && ((task.anticipateQuestion && !task.continuing) ||
@@ -345,7 +370,7 @@ export class LiveTranslation {
     }
   }
 
-  update(confirmed, final = false, preview = "") {
+  update(confirmed, final = false, preview = "", endpoint = false, quietMs = 0) {
     if (!this.target) return;
     if (!confirmed.startsWith(this.source)) return this.switchTarget(this.target, confirmed, final);
     if (final) {
@@ -366,8 +391,16 @@ export class LiveTranslation {
       this.pace = now - first.at < 600 ? 0 : Math.min(10, 1000 * chars / (now - first.at));
       this.setSource(confirmed, final);
     }
-    const sealed = this.sealBeforeQuestion(previous) || this.sealThought(previous);
-    this.anticipate(preview);
+    // A silence endpoint also releases one-word replies with no punctuation.
+    // Do not end the translation session or commit the next speaker's draft.
+    const tail = this.spans.at(-1);
+    const release = endpoint && !!tail && !tail.sealed;
+    if (release) {
+      tail.sealed = true;
+      this.waiting = false;
+    }
+    const sealed = release || this.sealBeforeQuestion(previous) || this.sealThought(previous);
+    this.anticipate(preview, quietMs);
     if (!changed && !sealed) return;
     if (this.backfilling && (this.spans[this.nextCommit]?.sealed || final)) {
       this.cancel();
@@ -477,7 +510,7 @@ export class LiveTranslation {
         const {end, span} = item;
         const phrase = span.slice(item.carry) + (item.handoff ?? "");
         let text = phrase.trim();
-        if (this.spoken) text = spokenSource(text);
+        if (this.spoken && !this.fullSpeech) text = spokenSource(text);
         const source = text;
         let plan, preparedEnd;
         // A growing source can reorder the translation from the very first
@@ -493,21 +526,26 @@ export class LiveTranslation {
             const context = this.contextFor(item);
             const task = this.forecast;
             let prepared;
+            const replan = task?.item === item && task.anticipateQuestion && !task.question;
             if (task?.item === item && (item.sealed || this.final)) {
-              if ((!task.anticipateQuestion || task.question) && task.span === phrase && task.source === source &&
+              // If the predicted question never came, the private result is
+              // still valid when the actual request would use the same budget.
+              if (replan) plan = this.plan(source, end, item.start);
+              if ((!replan || (this.experimentalScheduling && task.plan?.budget === plan?.budget)) &&
+                  task.span === phrase && task.source === source &&
                   task.context?.text === context?.text && task.context?.translation === context?.translation) {
                 prepared = await task.result;
                 if (signal.aborted) return;
                 if (prepared) {
-                  plan = task.plan;
+                  if (!replan) plan = task.plan;
                   if (item.handoff) preparedEnd = item.start + item.carry + task.span.length;
                   this.onForecast?.("hit", item.start, end);
                 }
               }
               this.clearForecast(!!prepared);
             }
-            if (!prepared && (item.sealed || this.final) && item.start >= this.spans[this.nextCommit]?.start) {
-              plan = this.plan(source, end);
+            if (!prepared && !replan && (item.sealed || this.final) && item.start >= this.spans[this.nextCommit]?.start) {
+              plan = this.plan(source, end, item.start);
             }
             text = prepared || await this.translate(text, this.target, signal, draft, context, plan?.budget);
           } catch {

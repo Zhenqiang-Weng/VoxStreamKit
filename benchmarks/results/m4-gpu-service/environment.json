@@ -1,0 +1,115 @@
+{
+  "host": {
+    "chip": "Apple M4",
+    "physical_memory_bytes": 17179869184,
+    "macOS": "27.2.1",
+    "arch": "arm64",
+    "compiler": "Apple clang version 21.0.0 (clang-2100.4.1.1)"
+  },
+  "libraries": {
+    "mlx": "0.33.0",
+    "mlx-metal": "0.33.0",
+    "numpy": "2.6.0",
+    "websockets": "16.1.1"
+  },
+  "python": "3.12.9",
+  "servers": {
+    "before": {
+      "file": "vox-serve",
+      "bytes": 1732816,
+      "sha256": "0a83e6356ad99458dcf03186a33b87520396db3855f4965de12c64e621abb9da"
+    },
+    "after": {
+      "file": "vox-serve",
+      "bytes": 1734304,
+      "sha256": "d7e89d4125df03fb8dabf74ffff8620198522ffcdd7425a52250dbf56ea657a4"
+    }
+  },
+  "shared_runtime": [
+    {
+      "file": "libjaccl.dylib",
+      "bytes": 2456432,
+      "sha256": "87a1bbf06977be803175c09fecd4a4426171d388096912f421451760e47a855d"
+    },
+    {
+      "file": "libmlx.dylib",
+      "bytes": 22966192,
+      "sha256": "d656f9e69f6256377eb882db4d30910ceb26ee54fa3479f6b71146569dd3782e"
+    },
+    {
+      "file": "libonnxruntime.1.dylib",
+      "bytes": 35272344,
+      "sha256": "fa585fabbea65b823b9a8f7e27d46aee3989d1be7e36b528203d3a1fd613aae7"
+    },
+    {
+      "file": "mlx.metallib",
+      "bytes": 229656160,
+      "sha256": "eb85b5953c11ecec1d1ec0b4949c50a7241f1fb67ebc9515f7fd2744e98405a8"
+    }
+  ],
+  "model": [
+    {
+      "file": "config.json",
+      "bytes": 2398,
+      "sha256": "9eecf6f1b383e343889c2e6010e632590fa57d4bc678e151c7d6a160a0dfb04a"
+    },
+    {
+      "file": "streamkit-int8.safetensors",
+      "bytes": 1006198784,
+      "sha256": "b0804deca3d2206ec42e8e2b3b83a0ea8c391a80853445d888f934216f79971c"
+    },
+    {
+      "file": "tokenizer.json",
+      "bytes": 11429653,
+      "sha256": "fe1fad59be22a41ee293363fcf95fdedbc7c93f3b49270b1d2e18bd1399a7a05"
+    }
+  ],
+  "corpus": [
+    {
+      "file": "fleurs.wav",
+      "bytes": 5402924,
+      "sha256": "f3d7190b3d8a9d3950e778bae4f0c76b8d0e02d4a0e7e78477704c7625557592"
+    },
+    {
+      "file": "fleurs.txt",
+      "bytes": 2035,
+      "sha256": "aecab96990478d829ad35e924002b3f053bf3dc60f191d2529cb0985498664b1"
+    },
+    {
+      "file": "fleurs2.wav",
+      "bytes": 5678124,
+      "sha256": "7da2e39ca565b0384d4ad10a011193443b8f1725c4245be41be52bbe9184e752"
+    },
+    {
+      "file": "fleurs2.txt",
+      "bytes": 2050,
+      "sha256": "4de3bedde4ae55b0baebba071d18ab9a5b3a5df3dd98ade0e963f7c3db5f3cc3"
+    },
+    {
+      "file": "fleurs3.wav",
+      "bytes": 5485484,
+      "sha256": "237b42cbaf167a33c1ff8d62541aee0c829f6de58a4ec17b60ec13c337b1e754"
+    },
+    {
+      "file": "fleurs3.txt",
+      "bytes": 2180,
+      "sha256": "cd799a69f830ca0ea0ba06466f79adacf7f3ac2f8f565a6bdfa8b96dfc96be7c"
+    }
+  ],
+  "order": [
+    "base-1",
+    "base-trace",
+    "fast-trace",
+    "fast-1",
+    "fast-2",
+    "base-2",
+    "base-3",
+    "fast-3",
+    "fast-other",
+    "base-other"
+  ],
+  "plans": {
+    "20261229": "dcba3b07bafd74a5455877642327fbe808b2ea350a62574a1b3f5c400ae7e10b",
+    "20270101": "4b02b1277cb6fd6a9d23339f41cdec8cc9c1461ba6417af4faa9e8becb1db04a"
+  }
+}

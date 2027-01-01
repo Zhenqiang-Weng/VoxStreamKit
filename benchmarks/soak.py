@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import csv
+import hashlib
 import json
 import random
 from dataclasses import asdict, dataclass
@@ -80,6 +81,30 @@ def elapsed(t0):
     return round(1000 * (perf_counter() - t0), 3)
 
 
+@dataclass
+class FirstCharacter:
+    """Track when the first alphanumeric character last changed, including retractions."""
+
+    char: str = ""
+    since_ms: float = 0
+    end_ms: float = 0
+    locked: bool = False
+
+    def observe(self, meta, event, received_ms):
+        if self.locked:
+            return
+        first = normalize(event["text"])[:1]
+        if first != self.char:
+            self.char = first
+            self.since_ms = received_ms
+            self.end_ms = event["end_ms"]
+        if first and event["type"] == "final":
+            # Later segment text is appended and cannot revise this first word.
+            self.locked = True
+            meta["retained_first_ms"] = self.since_ms
+            meta["retained_first_end_ms"] = self.end_ms
+
+
 def transport_times(event, due, sent_ms, now):
     """Only meaningful on a shared host using the same perf_counter clock."""
     if "timing" not in event:
@@ -147,6 +172,7 @@ async def session(url, t0, data, case, meta, updates, transcripts, handoffs, sch
 
         async def receive():
             stable = ""
+            onset = FirstCharacter()
             pieces = []
             terminal = ""
             last = 0
@@ -172,6 +198,15 @@ async def session(url, t0, data, case, meta, updates, transcripts, handoffs, sch
                 ):
                     raise ValueError("Committed prefix changed")
                 stable = event["stable_text"]
+                # Same wall clock as the PCM schedule. Include the first
+                # audio chunk, leading silence, inference and transport.
+                if "first_text_ms" not in meta and event["text"].strip():
+                    meta["first_text_ms"] = round((now - epoch) * 1000, 3)
+                    meta["first_text_end_ms"] = event["end_ms"]
+                if "first_stable_ms" not in meta and stable.strip():
+                    meta["first_stable_ms"] = round((now - epoch) * 1000, 3)
+                if not onset.locked:
+                    onset.observe(meta, event, round((now - epoch) * 1000, 3))
                 end = event["end_ms"]
                 meta["capped"] += int(event["limit_hit"])
                 if event["compute_ms"] is not None and end > last:
@@ -223,6 +258,9 @@ async def session(url, t0, data, case, meta, updates, transcripts, handoffs, sch
                     raise ValueError("Missing result on finished audio")
                 text = normalize("".join(pieces))
                 ref = normalize("".join(data[i][2] for i in case.ids))
+                if onset.char != text[:1]:
+                    raise ValueError("Inconsistent first character across segments")
+                meta["first_matches_reference"] = bool(text and text[:1] == ref[:1])
                 meta.update(chars=len(ref), segments=len(pieces))
                 transcripts[meta["session"]] = (case.ids, ref, text)
 
@@ -242,6 +280,7 @@ def score(sessions, transcripts):
             continue
         ids, ref, text = transcripts[meta["session"]]
         meta["errors"] = distance(ref, text)
+        meta["normalized_digest"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
         key = (meta["lane"], ids)
         if key in first:
             meta["paired_edits"] = distance(first[key], text)

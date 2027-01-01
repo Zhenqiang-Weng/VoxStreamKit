@@ -143,6 +143,10 @@ def test_web_demo_assets_and_sample_do_not_start_inference(echo):
         for asset in (
             "app.mjs",
             "audio.mjs",
+            "audio-plugins.mjs",
+            "capture.mjs",
+            "devices.mjs",
+            "sound-panel.mjs",
             "session.mjs",
             "translation.mjs",
             "speech.mjs",
@@ -175,6 +179,7 @@ def fake_mt(tmp_path, monkeypatch):
     monkeypatch.setattr(
         translation, "ProcessPoolExecutor", lambda **kwargs: ThreadPoolExecutor(max_workers=1)
     )
+    monkeypatch.setattr(translation, "_warmup_repairs", lambda path: None)
     return tmp_path
 
 
@@ -182,6 +187,7 @@ def fake_mt(tmp_path, monkeypatch):
 def test_m4_speech_primes_asr_last_without_admitting_a_session(echo, fake_mt, monkeypatch, warmup):
     order = []
     monkeypatch.setattr(translation, "_translate", lambda *args: order.append("mt") or "ok")
+    monkeypatch.setattr(translation, "_warmup_repairs", lambda path: order.append("repair"))
     monkeypatch.setattr(echo, "warmup_attention", lambda: order.append("asr"), raising=False)
     app = create_app(
         loader=lambda: echo,
@@ -191,7 +197,7 @@ def test_m4_speech_primes_asr_last_without_admitting_a_session(echo, fake_mt, mo
         tts_loader=lambda: order.append("speech") or object(),
     )
     with TestClient(app):
-        assert order == ["mt", "speech"] + (["asr"] if warmup else [])
+        assert order == ["mt", "repair", "speech"] + (["asr"] if warmup else [])
         assert bool(echo.inputs) == warmup
         assert not app.state.engine.sessions
         assert not app.state.engine.histogram
@@ -452,6 +458,69 @@ def test_wav_input_validation_and_upload_limit(echo):
         assert not echo.inputs
 
 
+def test_ws_silence_finishes_one_turn_without_closing_or_redecoding_the_gap(echo):
+    def voiced(letter):
+        data = np.full(3200, 2000, dtype="<i2")
+        data[0] = ord(letter)
+        return data.tobytes()
+
+    with client(echo) as api, api.websocket_connect(WS + "?silence_ms=1000") as ws:
+        ready = ws.receive_json()
+        assert (ready["silence_ms"], ready["silence_db"]) == (1000, -48)
+        quiet = bytes(6400)
+        ws.send_bytes(quiet)
+        assert ws.receive_json()["idle"] and not echo.inputs
+        for segment, letter in enumerate("BC"):
+            ws.send_bytes(voiced(letter))
+            first = ws.receive_json()
+            assert first["text"] == letter and not first["stable_text"]
+            assert first["segment"] == segment
+            assert first["turn_ms"] == 200
+            for _ in range(4):
+                ws.send_bytes(quiet)
+                assert ws.receive_json()["type"] == "partial"
+            ws.send_bytes(quiet)
+            final = ws.receive_json()
+            assert final["endpoint"] == "silence" and final["type"] == "final"
+            assert final["text"] == final["stable_text"] == letter
+            assert final["end_ms"] == 1400 + segment * 1800
+            assert final["turn_ms"] == 1200
+            before = len(echo.inputs)
+            for _ in range(3):
+                ws.send_bytes(quiet)
+                idle = ws.receive_json()
+                assert idle["idle"] and not idle["final"] and idle["segment"] == segment + 1
+            assert len(echo.inputs) == before
+        ws.send_bytes(bytes(160))
+        ws.send_json({"type": "finish"})
+        assert ws.receive_json()["idle"]
+        done = ws.receive_json()
+        assert done["type"] == "done" and done["segments"] == 2 and done["duration_ms"] == 3805
+
+
+def test_silence_is_session_local_and_voice_resumption_resets_the_timer(echo):
+    with client(echo) as api:
+        with api.websocket_connect(WS + "?silence_ms=600&silence_db=-54") as ws:
+            assert ws.receive_json()["silence_db"] == -54
+            for letter in "BC":
+                ws.send_bytes(pcm(letter))
+                assert not ws.receive_json()["final"]
+                for _ in range(2):
+                    ws.send_bytes(bytes(6400))
+                    assert not ws.receive_json()["final"]
+            ws.send_bytes(bytes(6400))
+            assert ws.receive_json()["endpoint"] == "silence"
+            ws.send_json({"type": "finish"})
+            assert ws.receive_json()["type"] == "done"
+        with api.websocket_connect(WS) as ws:
+            assert ws.receive_json()["silence_ms"] == 0
+            ws.send_json({"type": "finish"})
+            assert ws.receive_json()["type"] == "done"
+        for params in ("silence_ms=-1", "silence_ms=399", "silence_db=-5"):
+            with api.websocket_connect(WS + "?" + params) as ws:
+                assert ws.receive_json()["type"] == "error"
+
+
 def test_ws_odd_splits_coalescing_commit_and_final_short_tail(echo):
     with client(echo) as api, api.websocket_connect(WS) as ws:
         ready = ws.receive_json()
@@ -617,6 +686,17 @@ def test_numeric_output_and_sentence_guard_are_visible_to_clients(echo):
             assert final["stable_text"] == "15米" and final["final"]
             assert ws.receive_json()["type"] == "done"
         assert api.post(HTTP, files={"file": wav()}).json()["text"] == "15米"
+
+
+def test_experimental_mt_scheduler_requires_m4(echo, fake_mt, monkeypatch):
+    with pytest.raises(ValueError, match="requires --m4-translation"):
+        create_app(experimental_mt_scheduling=True)
+    monkeypatch.setattr(translation, "_translate", lambda *args: "ok")
+    for enabled in (False, True):
+        opts = {"experimental_mt_scheduling": True} if enabled else {}
+        with client(echo, translation_model=fake_mt, m4_translation=True, **opts) as api:
+            assert api.get("/health").json()["experimental_mt_scheduling"] is enabled
+            assert api.app.state.translator.priority.experimental is enabled
 
 
 def test_translation_draft_opt_in(echo, fake_mt, monkeypatch):
